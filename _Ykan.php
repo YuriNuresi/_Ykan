@@ -4649,6 +4649,47 @@ $dataJson = json_encode(ykanPublicData($data));
             .page, .dash-view { padding: 14px 12px 40px; }
             .search-input { width: 100%; }
         }
+
+        /* === PERSONAGGI DI SFONDO ===
+           Disegno a china fisso dietro le pagine, sfumato ai bordi. Il bianco sparisce con
+           multiply (chiaro); nel tema scuro si inverte e si fonde con screen. */
+        body::before { content: ''; position: fixed; z-index: -1; pointer-events: none;
+            right: 0; bottom: 0; width: min(46vw, 620px); height: min(92vh, 1085px);
+            background: no-repeat center bottom / contain; opacity: .13; transition: opacity .4s;
+            mix-blend-mode: multiply;
+            -webkit-mask-image: radial-gradient(ellipse 60% 55% at 50% 55%, #000 35%, transparent 100%);
+                    mask-image: radial-gradient(ellipse 60% 55% at 50% 55%, #000 35%, transparent 100%); }
+        body.dark::before { filter: invert(1); mix-blend-mode: screen; opacity: .11; }
+        /* Un personaggio per pagina: ninja (Home/Kanban), rapper (Progetti), androide DJ (Claude), detective (Settings) */
+        body[data-view="home"]::before   { background-image: url('img/chars/home.webp'); }
+        body[data-view="kanban"]::before { background-image: url('img/chars/kanban.webp'); }
+        body[data-view="dashboard"]::before { background-image: url('img/chars/dash-focus.webp'); }
+        body[data-view="dashboard"][data-tab="pm"]::before       { background-image: url('img/chars/dash-pm.webp'); }
+        body[data-view="dashboard"][data-tab="resume"]::before   { background-image: url('img/chars/dash-resume.webp'); }
+        body[data-view="dashboard"][data-tab="week"]::before     { background-image: url('img/chars/dash-week.webp'); }
+        body[data-view="dashboard"][data-tab="review"]::before   { background-image: url('img/chars/dash-review.webp'); }
+        body[data-view="dashboard"][data-tab="git"]::before      { background-image: url('img/chars/dash-git.webp'); }
+        body[data-view="dashboard"][data-tab="graphify"]::before { background-image: url('img/chars/dash-graphify.webp'); }
+        body[data-view="claude"]::before { background-image: url('img/chars/claude.webp'); }
+        body[data-view="claude"][data-tab="plugins"]::before   { background-image: url('img/chars/claude-plugins.webp'); }
+        body[data-view="claude"][data-tab="memory"]::before    { background-image: url('img/chars/claude-memory.webp'); }
+        body[data-view="claude"][data-tab="routines"]::before  { background-image: url('img/chars/claude-routines.webp'); }
+        body[data-view="claude"][data-tab="context"]::before   { background-image: url('img/chars/claude-context.webp'); }
+        body[data-view="claude"][data-tab="modes"]::before     { background-image: url('img/chars/claude-modes.webp'); }
+        body[data-view="claude"][data-tab="providers"]::before { background-image: url('img/chars/claude-providers.webp'); }
+        body[data-view="claude"][data-tab="rc"]::before        { background-image: url('img/chars/claude-rc.webp'); }
+        body[data-view="claude"][data-tab="news"]::before      { background-image: url('img/chars/claude-news.webp'); }
+        body[data-view="claude"][data-tab="wa"]::before        { background-image: url('img/chars/claude-wa.webp'); }
+        body[data-view="settings"]::before { background-image: url('img/chars/settings-generale.webp'); }
+        body[data-view="settings"][data-tab="progetti"]::before    { background-image: url('img/chars/settings-progetti.webp'); }
+        body[data-view="settings"][data-tab="account"]::before     { background-image: url('img/chars/settings-account.webp'); }
+        body[data-view="settings"][data-tab="bridge"]::before      { background-image: url('img/chars/settings-bridge.webp'); }
+        body[data-view="settings"][data-tab="claude-code"]::before { background-image: url('img/chars/settings-claude-code.webp'); }
+        body[data-view="settings"][data-tab="another-ai"]::before  { background-image: url('img/chars/settings-another-ai.webp'); }
+        body[data-view="settings"][data-tab="github"]::before      { background-image: url('img/chars/settings-github.webp'); }
+        body[data-view="settings"][data-tab="aspetto"]::before     { background-image: url('img/chars/settings-aspetto.webp'); }
+        body[data-view="settings"][data-tab="strumenti"]::before   { background-image: url('img/chars/settings-strumenti.webp'); }
+        @media (max-width: 760px) { body::before { display: none; } }
     </style>
     <!-- Custom theme overrides (populated on load + when switching themes) -->
     <style id="customThemeStyle"><?= !empty($data['config']['theme_file']) ? ykanThemeCss($data['config']['theme_file']) : '' ?></style>
@@ -7175,6 +7216,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
     function showView(view) {
         if (!['home', 'dashboard', 'settings', 'claude'].includes(view)) view = 'kanban';
         document.body.dataset.view = view;
+        document.body.dataset.tab = ({ dashboard: dashTabName, claude: claudeTabName, settings: settingsTabName })[view] || '';
         document.getElementById('tabHome').classList.toggle('active', view === 'home');
         document.getElementById('tabKanban').classList.toggle('active', view === 'kanban');
         document.getElementById('tabDash').classList.toggle('active', view === 'dashboard');
@@ -7325,6 +7367,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
 
     function dashTab(name) {
         dashTabName = name;
+        if (document.body.dataset.view === 'dashboard') document.body.dataset.tab = name;
         try { localStorage.setItem('ykan_dash_tab', name); } catch (_) {}
         dashSetTitle();
         dashSeen.clear();
@@ -10076,6 +10119,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
     function settingsTab(name) {
         if (name === 'api-ai') name = 'another-ai'; // la vecchia scheda della chiave Gemini
         settingsTabName = name;
+        if (document.body.dataset.view === 'settings') document.body.dataset.tab = name;
         document.querySelectorAll('#settingsNav button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
         document.getElementById('settingsTitle').textContent = sideNavTitle('settingsNav', name) || 'Settings';
         try { localStorage.setItem('ykan_settings_tab', name); } catch (_) {}
@@ -10313,6 +10357,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
     };
     function claudeTab(name) {
         claudeTabName = name;
+        if (document.body.dataset.view === 'claude') document.body.dataset.tab = name;
         document.querySelectorAll('#claudeNav button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
         document.getElementById('claudeTitle').textContent = sideNavTitle('claudeNav', name) || 'Claude';
         if (name === 'rc') rcFetch();
