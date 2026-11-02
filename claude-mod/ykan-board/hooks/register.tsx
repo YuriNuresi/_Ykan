@@ -240,7 +240,7 @@ async function startSession($: Dollar, prompt: string, name: string): Promise<'a
       const background =
         `Avviata dal pannello Ykan (mod ykan-board) della sessione su questo progetto. ` +
         `Lavora in questa cartella condivisa: niente commit, niente cambi di branch; alla fine riassumi cosa hai fatto.`
-      await $.tool.call({
+      const r = (await $.tool.call({
         tool: START_SESSION,
         initiation: 'user_asked',
         context: 'fresh',
@@ -248,10 +248,14 @@ async function startSession($: Dollar, prompt: string, name: string): Promise<'a
         title: name.slice(0, 58),
         prompt,
         background,
-      } as never)
-      return 'annidata'
-    } catch {
-      // tool rifiutato: si ripiega sul Bridge
+      } as never)) as { deny?: string; isError?: boolean; text?: string; result?: unknown }
+      const said = r.deny ?? r.text ?? (typeof r.result === 'string' ? r.result : JSON.stringify(r.result ?? ''))
+      // Il tool risponde senza errore anche quando non avvia niente: conta solo un id di sessione.
+      if (!r.deny && !r.isError && /local_[0-9a-f-]{8,}|started|avviat/i.test(said)) return 'annidata'
+      $.ui.log(`ykan-board: sessione annidata non avviata: ${said.slice(0, 500)}`)
+      $.ui.toast(`Sessione annidata rifiutata da Desktop, uso il Bridge: ${said.slice(0, 160)}`)
+    } catch (err) {
+      $.ui.log(`ykan-board: sessione annidata non avviata: ${msg(err)}`)
     }
   }
   const dir = await $.session.cwd()
