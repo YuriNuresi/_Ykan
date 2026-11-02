@@ -1,0 +1,1 @@
+{ "name": "ykan-board", "version": "0.1.0", "description": "Pannello Ykan accanto alla chat e card attiva sopra il prompt", "types": "./types/index.d.ts" }
