@@ -228,13 +228,81 @@ async function openDoc($: Dollar, path: string) {
   await $.process.run(['explorer.exe', `${cwd}\\${path.replace(/\//g, '\\')}`]).catch(() => undefined)
 }
 
-const PRIO: Record<string, string> = { high: '🔴', medium: '🟡', low: '⚪' }
 const isDone = (t: YkanTask) => /done/i.test(t.column)
 
 function ago(ms: number): string {
   const d = Math.floor((Date.now() - ms) / 86_400_000)
   return d <= 0 ? 'oggi' : d === 1 ? 'ieri' : `${d}g fa`
 }
+
+// ---- Grafica: come il pannello di sinistra di Claude Desktop (sezioni chiudibili, dato a destra) ----
+
+type Els = ReturnType<EngineInterface['ui']['resolve']>
+
+const ICON = 20
+const FONT = 'font-family="system-ui, -apple-system, Segoe UI, sans-serif"'
+const ACTIVE = 'userMessageBackground'
+const LIT = 'rgba(128, 128, 128, 0.14)'
+
+/** Colori [tema chiaro, tema scuro]. */
+const DOT: Record<string, readonly [string, string]> = {
+  high: ['#D14343', '#F07070'],
+  medium: ['#BA7517', '#EF9F27'],
+  low: ['#B4B2A9', '#5F5E5A'],
+  ok: ['#3B8A4F', '#6CC584'],
+  stale: ['#BA7517', '#EF9F27'],
+  missing: ['#D14343', '#F07070'],
+}
+const TERM: Record<string, string> = { high: 'error', medium: 'warning', low: 'inactive', ok: 'success', stale: 'warning', missing: 'error' }
+
+const canHover = (surface: string) => surface === 'desktop' || surface === 'vscode'
+const fillOf = (surface: string, isSelected: boolean) =>
+  isSelected ? { backgroundColor: ACTIVE } : canHover(surface) ? { backgroundColor: 'transparent', hover: { backgroundColor: LIT } } : {}
+const quietOf = (surface: string) => (canHover(surface) ? { hover: { backgroundColor: 'transparent' } } : {})
+const onHoverOnly = (surface: string) => (canHover(surface) ? ({ display: 'none', hover: { display: 'flex' } } as const) : {})
+
+const dotSvg = (kind: string, ring = false) => {
+  const [light, dark] = DOT[kind] ?? ['#B4B2A9', '#5F5E5A']
+  const paint = ring ? 'fill:none;stroke:' : 'fill:'
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="${ICON}" viewBox="0 0 12 ${ICON}">` +
+    `<style>.d{${paint}${light}}@media (prefers-color-scheme: dark){.d{${paint}${dark}}}</style>` +
+    `<circle class="d" cx="6" cy="10" r="${ring ? 3.25 : 4}" stroke-width="1.5"/></svg>`
+  )
+}
+
+const pillSvg = (text: string) => {
+  const width = Math.max(18, 12 + text.length * 6)
+  return {
+    width,
+    source:
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${ICON}" viewBox="0 0 ${width} ${ICON}">` +
+      '<style>.p{fill:#FAEEDA}.n{fill:#633806}@media (prefers-color-scheme: dark){.p{fill:#633806}.n{fill:#FAC775}}</style>' +
+      `<rect class="p" x="0" y="3" width="${width}" height="14" rx="7"/>` +
+      `<text class="n" x="${width / 2}" y="10.5" font-size="9.5" font-weight="600" ${FONT} text-anchor="middle" dominant-baseline="central">${text}</text></svg>`,
+  }
+}
+
+function dotOf(els: Els, surface: string, kind: string, alt: string, ring = false) {
+  const { Text } = els
+  if (surface !== 'terminal' && 'Svg' in els) {
+    const { Svg } = els
+    return <Svg source={dotSvg(kind, ring)} alt={alt} width={12} height={ICON} />
+  }
+  return <Text color={TERM[kind] ?? 'inactive'}>{ring ? '○' : '●'}</Text>
+}
+
+function pillOf(els: Els, surface: string, text: string) {
+  const { Text } = els
+  if (surface !== 'terminal' && 'Svg' in els) {
+    const { Svg } = els
+    const { source, width } = pillSvg(text)
+    return <Svg source={source} alt={text} width={width} height={ICON} />
+  }
+  return <Text color="warning">{text}</Text>
+}
+
+const PRIO_LABEL: Record<string, string> = { high: 'Priorità alta', medium: 'Priorità media', low: 'Priorità bassa' }
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -285,9 +353,9 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const ui = $.ui.resolve(e)
-    const { Box, Text, Button } = ui
-    const Select = 'Select' in ui ? ui.Select : undefined
+    const els = $.ui.resolve(e)
+    const { Box, Text, Button } = els
+    const Select = 'Select' in els ? els.Select : undefined
     const p = await read($, project)
     const err = await read($, error)
     const pn = await read($, panel)
@@ -298,32 +366,88 @@ export const register: Register = on => {
     const width = e.props.bodyColumns ?? 40
     const cut = (s: string, room: number) => (s.length > room ? s.slice(0, Math.max(1, room - 1)) + '…' : s)
     const openCards = (pn?.cards ?? []).filter(t => !isDone(t))
-    const current = pn?.versions[0]
+    const quiet = quietOf(e.surface)
+    const hoverOnly = onHoverOnly(e.surface)
+    const isOpen = (key: string, byDefault: boolean) => opened[key] ?? byDefault
+    const toggle = (key: string, now: boolean) => update($, open, o => ({ ...o, [key]: !now }))
 
-    const row = (t: YkanTask) => (
-      <Box key={`row-${t.id}`}>
-        <Button
-          key={`act-${t.id}`}
-          plain
-          onPress={() => setActive($, a?.id === t.id ? null : { id: t.id, title: t.title, project: p ?? '' })}
-        >
-          {a?.id === t.id ? '▶ ' : '  '}
-          {PRIO[t.priority] ?? '·'} <Text dimColor>#{t.id}</Text> {cut(t.title, width - 16)}
-        </Button>
-        <Button key={`done-${t.id}`} plain label=" ✓" onPress={() => markDone($, t.id)} />
-      </Box>
-    )
+    // Intestazione di sezione: titolo ▸/▾ a sinistra, riassunto in grigio a destra.
+    const section = (key: string, title: string, summary: string, byDefault: boolean) => {
+      const now = isOpen(key, byDefault)
+      return (
+        <Box key={`h-${key}`} flexDirection="row" alignItems="center" columnGap={1} marginTop={1} {...fillOf(e.surface, false)}>
+          <Box flexGrow={1} flexShrink={1}>
+            <Button key={`hb-${key}`} plain {...quiet} onPress={() => toggle(key, now)}>
+              <Text bold>{title}</Text> <Text dimColor>{now ? '▾' : '▸'}</Text>
+            </Button>
+          </Box>
+          <Text dimColor tabular>{summary}</Text>
+        </Box>
+      )
+    }
+
+    const cardRow = (t: YkanTask) => {
+      const isActive = a?.id === t.id
+      return (
+        <Box key={`row-${t.id}`} flexDirection="row" alignItems="center" columnGap={1} paddingLeft={2} {...fillOf(e.surface, isActive)}>
+          {dotOf(els, e.surface, t.priority, PRIO_LABEL[t.priority] ?? t.priority)}
+          <Box flexGrow={1} flexShrink={1}>
+            <Button
+              key={`act-${t.id}`}
+              plain
+              {...quiet}
+              onPress={() => setActive($, isActive ? null : { id: t.id, title: t.title, project: p ?? '' })}
+            >
+              {isActive ? <Text bold>{cut(t.title, width - 18)}</Text> : cut(t.title, width - 18)}
+            </Button>
+          </Box>
+          <Box flexDirection="row" {...hoverOnly}>
+            <Button key={`done-${t.id}`} plain dimColor label="✓ Done" onPress={() => markDone($, t.id)} />
+          </Box>
+          <Text dimColor tabular>{isActive ? 'attiva' : `#${t.id}`}</Text>
+        </Box>
+      )
+    }
+
+    const versionBlock = (v: { id: string; name: string }, i: number) => {
+      const list = openCards.filter(t => t.version_id === v.id)
+      const key = `ver:${v.id}`
+      const now = isOpen(key, i === 0)
+      return (
+        <Box key={`ver-${v.id}`} flexDirection="column">
+          <Box key={`vrow-${v.id}`} flexDirection="row" alignItems="center" columnGap={1} {...fillOf(e.surface, false)}>
+            <Box flexGrow={1} flexShrink={1}>
+              <Button key={`vbtn-${v.id}`} plain {...quiet} onPress={() => toggle(key, now)}>
+                <Text dimColor>{now ? '▾' : '▸'}</Text> {v.name}
+              </Button>
+            </Box>
+            {i === 0 && pillOf(els, e.surface, 'attuale')}
+            <Text dimColor tabular>{String(list.length)}</Text>
+          </Box>
+          {now && list.map(cardRow)}
+          {now && list.length === 0 && (
+            <Box key={`vempty-${v.id}`} paddingLeft={2}>
+              <Text dimColor>nessuna card aperta</Text>
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    const docKind = (f: DocFile) => (!f.exists ? 'missing' : f.isStale ? 'stale' : 'ok')
+    const staleCount = d.filter(f => !f.exists || f.isStale).length
+    const current = pn?.versions[0]
 
     return (
       <Box flexDirection="column">
         {pn && Select && (
-          <Box flexDirection="column" marginBottom={1}>
+          <Box flexDirection="row" alignItems="center" columnGap={1}>
+            <Text dimColor>Modalità</Text>
             <Select
               key="mode"
-              label="Modalità"
               value={pn.mode_id}
               options={[
-                { value: '', label: '— nessuna modalità —' },
+                { value: '', label: '— nessuna —' },
                 ...pn.modes.map(m => ({ value: m.id, label: `${m.icon} ${m.name}` })),
               ]}
               onSelect={(value: string) => setMode($, value)}
@@ -332,47 +456,31 @@ export const register: Register = on => {
           </Box>
         )}
 
-        <Box>
-          <Text bold>{p ?? '—'} </Text>
-          {current && <Text dimColor>· {current.name} </Text>}
-          <Text dimColor>· {openCards.length} aperte </Text>
-          <Button key="refresh" plain label="↻" onPress={() => refresh($)} />
-        </Box>
-        {err && <Text color="red">{err}</Text>}
-
-        {(pn?.versions ?? []).map((v, i) => {
-          const list = openCards.filter(t => t.version_id === v.id)
-          const isOpen = opened[v.id] ?? i === 0
-          return (
-            <Box key={`ver-${v.id}`} flexDirection="column">
-              <Button
-                key={`vbtn-${v.id}`}
-                plain
-                onPress={() => update($, open, o => ({ ...o, [v.id]: !isOpen }))}
-              >
-                {isOpen ? '▾ ' : '▸ '}
-                <Text bold>{v.name}</Text>
-                {i === 0 ? <Text color="yellow"> attuale</Text> : ''} <Text dimColor>({list.length})</Text>
-              </Button>
-              {isOpen && list.map(row)}
-              {isOpen && list.length === 0 && <Text dimColor>   vuota</Text>}
-            </Box>
-          )
-        })}
-
-        {d.length > 0 && (
-          <Box flexDirection="column" marginTop={1}>
-            <Text bold>📚 Documentazione</Text>
-            {d.map(f => (
-              <Button key={`doc-${f.path}`} plain onPress={() => f.exists && openDoc($, f.path)}>
-                {f.exists ? (f.isStale ? '⚠ ' : '  ') : '✗ '}
-                {cut(f.path, width - 14)} <Text dimColor>{f.exists ? ago(f.mtimeMs) : 'manca'}</Text>
-              </Button>
-            ))}
+        <Box flexDirection="row" alignItems="center" columnGap={1} marginTop={1}>
+          <Box flexGrow={1} flexShrink={1}>
+            <Text bold>{p ?? '—'}</Text>
           </Box>
-        )}
+          <Button key="refresh" plain dimColor label="↻" onPress={() => refresh($)} />
+        </Box>
+        {err && <Text color="error">{err}</Text>}
 
-        <Text dimColor>Clic card = attiva · ✓ = Done · ⚠ doc indietro</Text>
+        {pn && section('cards', 'Card', `${current ? current.name + ' · ' : ''}${openCards.length} aperte`, true)}
+        {pn && isOpen('cards', true) && pn.versions.map(versionBlock)}
+
+        {d.length > 0 && section('docs', 'Documentazione', staleCount ? `${staleCount} da aggiornare` : 'aggiornata', true)}
+        {d.length > 0 &&
+          isOpen('docs', true) &&
+          d.map(f => (
+            <Box key={`drow-${f.path}`} flexDirection="row" alignItems="center" columnGap={1} paddingLeft={2} {...fillOf(e.surface, false)}>
+              {dotOf(els, e.surface, docKind(f), f.exists ? (f.isStale ? 'Indietro rispetto al codice' : 'Aggiornata') : 'Manca')}
+              <Box flexGrow={1} flexShrink={1}>
+                <Button key={`doc-${f.path}`} plain {...quiet} onPress={() => f.exists && openDoc($, f.path)}>
+                  {cut(f.path, width - 16)}
+                </Button>
+              </Box>
+              <Text dimColor tabular>{f.exists ? ago(f.mtimeMs) : 'manca'}</Text>
+            </Box>
+          ))}
       </Box>
     )
   })
