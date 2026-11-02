@@ -17,6 +17,7 @@ const error = atom({ plugin: 'ykan-board', key: 'error' } as const, null)
 const busy = atom({ plugin: 'ykan-board', key: 'busy' } as const, null)
 const active = atom({ plugin: 'ykan-board', key: 'active' } as const, null, { shape: 'active-1' })
 const open = atom({ plugin: 'ykan-board', key: 'open' } as const, {}, { shape: 'open-1' })
+const pending = atom({ plugin: 'ykan-board', key: 'pending' } as const, null, { shape: 'pending-1' })
 
 type Dollar = EngineInterface
 
@@ -233,27 +234,38 @@ const START_SESSION = 'mcp__ccd_session__start_session'
 // Nuova sessione per un lavoro: in Claude Desktop annidata sotto questa (il tool delle sessioni
 // collegate), altrimenti dal Bridge (/desktop/new), che la apre in Desktop quando ha finito.
 // Ritorna come è partita, per la notifica.
-async function startSession($: Dollar, prompt: string, name: string): Promise<'annidata' | 'bridge'> {
+async function startSession($: Dollar, prompt: string, name: string): Promise<'annidata' | 'proposta' | 'bridge'> {
   const tools = await $.tool.list().catch(() => [])
   if (tools.some(t => t.name === START_SESSION)) {
     try {
       const background =
         `Avviata dal pannello Ykan (mod ykan-board) della sessione su questo progetto. ` +
         `Lavora in questa cartella condivisa: niente commit, niente cambi di branch; alla fine riassumi cosa hai fatto.`
-      const r = (await $.tool.call({
-        tool: START_SESSION,
-        initiation: 'user_asked',
-        context: 'fresh',
-        use_worktree: false,
-        title: name.slice(0, 58),
-        prompt,
-        background,
-      } as never)) as { deny?: string; isError?: boolean; text?: string; result?: unknown }
-      const said = r.deny ?? r.text ?? (typeof r.result === 'string' ? r.result : JSON.stringify(r.result ?? ''))
+      const ask = async (initiation: 'user_asked' | 'own_initiative') => {
+        const r = (await $.tool.call({
+          tool: START_SESSION,
+          initiation,
+          context: 'fresh',
+          use_worktree: false,
+          title: name.slice(0, 58),
+          prompt,
+          background,
+        } as never)) as { deny?: string; isError?: boolean; text?: string; result?: unknown }
+        const said = r.deny ?? r.text ?? (typeof r.result === 'string' ? r.result : JSON.stringify(r.result ?? ''))
+        return { isOk: !r.deny && !r.isError, said }
+      }
       // Il tool risponde senza errore anche quando non avvia niente: conta solo un id di sessione.
-      if (!r.deny && !r.isError && /local_[0-9a-f-]{8,}|started|avviat/i.test(said)) return 'annidata'
-      $.ui.log(`ykan-board: sessione annidata non avviata: ${said.slice(0, 500)}`)
-      $.ui.toast(`Sessione annidata rifiutata da Desktop, uso il Bridge: ${said.slice(0, 160)}`)
+      const first = await ask('user_asked')
+      if (first.isOk && /local_[0-9a-f-]{8,}|started|avviat/i.test(first.said)) return 'annidata'
+      // Desktop avvia da sé solo dopo un messaggio di Yuri; dopo un evento automatico permette
+      // solo di proporla: una scheda "New task" annidata che Yuri avvia con un clic.
+      if (/only on the user's own words|propose/i.test(first.said)) {
+        const second = await ask('own_initiative')
+        if (second.isOk && /task_|propos|card/i.test(second.said)) return 'proposta'
+        $.ui.log(`ykan-board: proposta non creata: ${second.said.slice(0, 500)}`)
+      }
+      $.ui.log(`ykan-board: sessione annidata non avviata: ${first.said.slice(0, 500)}`)
+      $.ui.toast(`Sessione annidata rifiutata da Desktop, uso il Bridge: ${first.said.slice(0, 160)}`)
     } catch (err) {
       $.ui.log(`ykan-board: sessione annidata non avviata: ${msg(err)}`)
     }
@@ -263,11 +275,32 @@ async function startSession($: Dollar, prompt: string, name: string): Promise<'a
   return 'bridge'
 }
 
-const startedText = (how: 'annidata' | 'bridge') =>
-  how === 'annidata' ? 'sessione annidata avviata qui sotto' : 'sessione avviata dal Bridge: si apre in Claude Desktop quando ha finito'
+const startedText = (how: 'annidata' | 'proposta' | 'bridge') =>
+  how === 'annidata' ? 'sessione annidata avviata qui sotto'
+    : how === 'proposta' ? 'proposta come scheda «New task» qui sotto: cliccala per avviarla'
+    : 'sessione avviata dal Bridge: si apre in Claude Desktop quando ha finito'
 
-// ▶ sulla card: la passa a una sessione nuova e la sposta in In Progress.
+// ▶ e Aggiorna non partono subito: chiedono conferma nel riquadro sopra la chat.
 async function startTask($: Dollar, t: YkanTask) {
+  await update($, pending, () => ({ kind: 'task', ref: t.id, label: `#${t.id} ${t.title}` }))
+}
+
+async function updateDoc($: Dollar, path: string) {
+  await update($, pending, () => ({ kind: 'doc', ref: path, label: `Aggiorna ${path}` }))
+}
+
+async function confirmPending($: Dollar) {
+  const p = await read($, pending)
+  await update($, pending, () => null)
+  if (!p) return
+  if (p.kind === 'doc') return runDoc($, p.ref)
+  const t = (await read($, panel))?.cards.find(c => c.id === p.ref)
+  if (t) await runTask($, t)
+  else $.ui.toast(`Card #${p.ref} non trovata`)
+}
+
+// La card passa a una sessione nuova e va in In Progress.
+async function runTask($: Dollar, t: YkanTask) {
   const p = await read($, project)
   const pn = await read($, panel)
   const version = pn?.versions.find(v => v.id === t.version_id)?.name
@@ -295,7 +328,7 @@ const DOC_KIND: Record<string, string> = {
   'documentazione.md': 'documentazione', 'struttura.md': 'struttura', 'changelog.md': 'changelog', 'readme.md': 'readme',
 }
 
-async function updateDoc($: Dollar, path: string) {
+async function runDoc($: Dollar, path: string) {
   const kind = DOC_KIND[path.toLowerCase()]
   const prompt = kind
     ? `Usa la skill ykan-docs con argomento "${kind}": crea o aggiorna ${path} del progetto in questa cartella leggendo il codice. Non fare commit.`
@@ -596,9 +629,23 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey) return next(e)
+    const ask = await read($, pending)
     const a = await read($, active)
-    if (!a || e.props.hasSurvey) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
+
+    if (ask) {
+      return (
+        <Box flexDirection="row" alignItems="center" columnGap={1}>
+          <Text>🚀 Avviare una sessione annidata per</Text>
+          <Text bold>{ask.label}</Text>
+          <Text>?</Text>
+          <Button key="ask-yes" variant="primary" label="Sì" onPress={() => confirmPending($)} />
+          <Button key="ask-no" label="No" onPress={() => update($, pending, () => null)} />
+        </Box>
+      )
+    }
+    if (!a) return next(e)
 
     return (
       <Box>

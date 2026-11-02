@@ -20,6 +20,7 @@ export type Panel = {
   doc_files: string[]
   cards: YkanTask[]
 }
+export type PendingStart = { kind: 'task' | 'doc'; ref: string; label: string }
 export type ActiveCard = { id: string; title: string; project: string }
 
 declare module 'claude-code' {
@@ -32,6 +33,7 @@ declare module 'claude-code' {
       busy: string | null
       active: Shaped<ActiveCard | null>
       open: Shaped<Record<string, boolean>>
+      pending: Shaped<PendingStart | null>
     }
   }
 }

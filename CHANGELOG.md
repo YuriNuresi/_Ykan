@@ -1,22 +1,43 @@
 # Changelog
 
-> Ultimo aggiornamento: 2026-10-30
+> Ultimo aggiornamento: 2026-11-02
 
-Tutte le modifiche rilevanti di Ykan (board `_Ykan.php`, server MCP `mcp.php`, Bridge locale `bridge/`, estensione).
+Tutte le modifiche rilevanti di Ykan (board `_Ykan.php`, server MCP `mcp.php`, Bridge locale `bridge/`, mod `claude-mod/`, estensione).
 Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/). Le versioni del Bridge sono indicate a parte.
 
 ## [Non rilasciato]
+
+### Cambiato
+- ▶ su una card e «↻ Aggiorna» su un documento non partono più subito: chiedono conferma («Sì» / «No») in un riquadro sopra la chat.
+- ▶ della mod: se Claude Desktop non avvia da sé la sessione annidata (lo fa solo dopo un messaggio di Yuri, non dopo un clic nel pannello), la propone come scheda «New task» annidata da avviare con un clic; il Bridge resta la riserva se nemmeno la proposta riesce.
+
+## [2026-11-02]
+
+### Aggiunto
+- Mod `ykan-board` per Claude Code (`claude-mod/ykan-board`, caricata con `CLAUDE_CODE_PLUGIN_DIRS`): pannello Ykan accanto alla chat con modalità del progetto, card per versione, documentazione con età dei file e card attiva sopra il prompt e nel contesto di Claude. Comandi `/ykan`, `/ykan progetto <nome>`, `/ykan auto`.
+- `mcp.php`: tool `project_panel` (tutto il progetto in JSON: modalità, versioni, documenti, card aperte) e `set_project_mode` (cambia la modalità del progetto), disponibili anche ai PC collegati.
+- Card della mod: clic sul titolo apre la card in loco (descrizione, criteri, dipendenze) con «▶ Avvia sessione», «Attiva qui» e «✓ Done».
+- ▶ su una card: la passa a una sessione nuova di Claude Code con descrizione, criteri e modalità, e la sposta in In Progress. In Claude Desktop la sessione parte annidata sotto quella corrente, nella stessa cartella e senza commit; altrimenti la avvia il Bridge (`/desktop/new`), che la apre in Desktop quando ha finito.
+- Documenti nel pannello della mod: «↻ Aggiorna» / «+ Crea» lancia una sessione con la skill `ykan-docs` (prompt libero per gli altri file).
+
+### Cambiato
+- Pannello della mod a sezioni chiudibili, pallini SVG per priorità e stato, dati allineati a destra.
+- La sezione Card mostra quante card sono aperte nella versione attuale e quante in tutto.
+
+### Corretto
+- ▶ della mod: se Claude Desktop non avvia davvero la sessione annidata (risponde senza errore ma senza id di sessione), si ripiega sul Bridge con un avviso che riporta il motivo, scritto anche nel log.
+
+## [2026-10-30]
 
 ### Aggiunto
 - Menu 📚 «Documentazione» sui progetti con cartella locale: crea o aggiorna DOCUMENTAZIONE.md, STRUTTURA.md, CHANGELOG.md e README.md aprendo Claude Code nel terminale con la skill `ykan-docs`.
 - Il menu mostra lo stato di ogni documento: manca, aggiornato, o più vecchio dell'ultimo commit.
 - «Note di progettazione della sessione»: si sceglie una sessione di Claude Code e Claude salva decisioni e prossimi passi in `docs/design/`.
 - Bridge: endpoint `/docs/status` (anche via relay) che legge presenza, data e righe dei documenti del progetto.
+- Claude → Provider AI: profili Anthropic / Ollama / OpenRouter / altro per Claude Code, globali o per progetto, con «Prova» e lettura dei modelli di Ollama.
+- «Avvia Ollama» lancia `ollama serve` nel terminale della board.
+- Personaggi manga di sfondo per ogni pagina e sotto-pagina (`img/chars/*.webp`), sfumati e adattati al tema chiaro/scuro; i `.webp` sono esclusi dalla Basic Auth.
 - Questo `CHANGELOG.md` e un `CLAUDE.md` che rimanda ai documenti del progetto.
-
-## [2026-10-30]
-
-### Aggiunto
 - Commit dalla board: finestra con diff, blocco dei segreti, messaggio e revisione scritti da Claude, test prima del commit, push senza force.
 - Righe versione nel Kanban: ogni progetto ha più righe (la prima è la versione attuale); si aggiungono, rinominano, spostano e promuovono; i Done di una riga eliminata vanno in archivio. Storico delle versioni con date su ogni task e select «Versione» nel popup.
 - Menu tasto destro (e chiave inglese) su task, celle, righe e progetti.
