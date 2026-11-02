@@ -185,7 +185,8 @@ $GLOBALS['ykanUserId'] = $__uid;
 
 // Chi non è il proprietario usa solo gli strumenti della board: niente file, DB, mail, sync.
 const MCP_USER_TOOLS = ['list_projects', 'board_summary', 'list_tasks', 'get_task', 'add_task', 'move_task',
-    'complete_task', 'add_label', 'set_task_label', 'thread_report', 'memory_snapshot', 'memory_propose'];
+    'complete_task', 'add_label', 'set_task_label', 'thread_report', 'memory_snapshot', 'memory_propose',
+    'project_panel', 'set_project_mode'];
 
 // Stati di un thread di un Claude Code Project (gli stessi gruppi del pannello Overview).
 const MCP_THREAD_STATES = ['working', 'waiting', 'review', 'landing', 'idle', 'resolved', 'failed'];
@@ -433,6 +434,19 @@ function mcp_tool_defs(): array {
     $projectArg = ['type' => 'string', 'description' => 'Project name (matches a swimlane in _Ykan).'];
     return [
         // -------- Phase 1: Kanban --------
+        [
+            'name' => 'project_panel',
+            'description' => 'Everything about one project as JSON, for a side panel: active work mode and the modes to choose from, versions, documentation files, open tasks with version/column/priority/acceptance.',
+            'inputSchema' => ['type' => 'object', 'properties' => ['project' => $projectArg], 'required' => ['project']],
+        ],
+        [
+            'name' => 'set_project_mode',
+            'description' => 'Set the work mode of a project (mode_id from project_panel, empty = none). Returns the mode, the pinned plugins/skills and the generated context, which the Bridge applies to the project folder.',
+            'inputSchema' => ['type' => 'object', 'properties' => [
+                'project' => $projectArg,
+                'mode_id' => ['type' => 'string', 'description' => 'Mode id, e.g. "p-feature"; empty to clear.'],
+            ], 'required' => ['project', 'mode_id']],
+        ],
         [
             'name' => 'list_projects',
             'description' => 'List all projects (swimlanes), whether each is linked to a folder, and its task count.',
@@ -893,6 +907,55 @@ function mcp_run_tool(string $name, array $a): string {
             $c = $data['cards'][$i];
             mcp_audit('set_task_label', ['seq' => $c['seq'] ?? null, 'title' => $c['title'], 'label' => $labelName]);
             return 'Set label on #' . ($c['seq'] ?? '?') . " '{$c['title']}' to $labelName.";
+        }
+
+        // Pannello della mod ykan-board (Claude Code): tutto il progetto in un colpo, in JSON.
+        case 'project_panel': {
+            $lane = mcp_find_lane($data, (string)($a['project'] ?? ''));
+            if (!$lane) throw new McpError("Project '" . ($a['project'] ?? '') . "' not found. Available: " . mcp_project_names($data));
+            $cols = array_column($data['columns'] ?? [], 'name', 'id');
+            $versions = ykanActiveVersions($lane);
+            $cards = [];
+            foreach (($data['cards'] ?? []) as $c) {
+                if (!empty($c['archived']) || ($c['swimlane_id'] ?? '') !== $lane['id']) continue;
+                $cards[] = [
+                    'id' => (string)($c['seq'] ?? ''), 'title' => (string)$c['title'],
+                    'column' => $cols[$c['column_id'] ?? ''] ?? '?', 'priority' => (string)($c['priority'] ?? 'medium'),
+                    'version_id' => ykanCardVersion($c, $lane),
+                    'description' => mb_substr((string)($c['description'] ?? ''), 0, 600),
+                    'acceptance' => array_values((array)($c['acceptance'] ?? [])),
+                    'depends_on' => array_values((array)($c['depends_on'] ?? [])),
+                    'epic' => $c['epic'] ?? null,
+                ];
+            }
+            $modes = array_map(fn($m) => ['id' => (string)$m['id'], 'name' => (string)($m['name'] ?? ''), 'icon' => (string)($m['icon'] ?? ''),
+                'description' => (string)($m['description'] ?? '')], (array)($data['config']['work_modes'] ?? []));
+            return json_encode([
+                'project' => $lane['name'], 'mode_id' => (string)($lane['mode_id'] ?? ''), 'modes' => $modes,
+                'versions' => array_map(fn($v) => ['id' => $v['id'], 'name' => $v['name']], $versions),
+                'doc_files' => array_values(array_map(fn($d) => (string)($d['path'] ?? ''), array_filter((array)($lane['doc_files'] ?? []), fn($d) => ($d['type'] ?? 'file') === 'file'))),
+                'columns' => array_values($cols), 'cards' => $cards,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        }
+
+        case 'set_project_mode': {
+            $lane = mcp_find_lane($data, (string)($a['project'] ?? ''));
+            if (!$lane) throw new McpError("Project '" . ($a['project'] ?? '') . "' not found.");
+            $modeId = trim((string)($a['mode_id'] ?? ''));
+            if (!preg_match('/^[\w-]{0,40}$/', $modeId)) throw new McpError('mode_id non valido.');
+            $mode = null;
+            foreach ((array)($data['config']['work_modes'] ?? []) as $m) if (($m['id'] ?? '') === $modeId) $mode = $m;
+            if ($modeId !== '' && !$mode) throw new McpError("Modalità '$modeId' non trovata.");
+            foreach ($data['swimlanes'] as &$l) {
+                if ($l['id'] === $lane['id']) { $l['mode_id'] = $modeId; $lane = $l; }
+            }
+            unset($l);
+            mcp_save($data);
+            return json_encode([
+                'mode' => $mode,
+                'pinned' => ['global' => $data['config']['mode_pinned'] ?? null, 'project' => $lane['mode_pinned'] ?? null],
+                'context' => $modeId !== '' ? (string)(($lane['mode_contexts'] ?? [])[$modeId] ?? '') : '',
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         }
 
         case 'get_task': {
