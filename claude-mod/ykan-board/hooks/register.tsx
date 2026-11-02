@@ -228,6 +228,82 @@ async function openDoc($: Dollar, path: string) {
   await $.process.run(['explorer.exe', `${cwd}\\${path.replace(/\//g, '\\')}`]).catch(() => undefined)
 }
 
+const START_SESSION = 'mcp__ccd_session__start_session'
+
+// Nuova sessione per un lavoro: in Claude Desktop annidata sotto questa (il tool delle sessioni
+// collegate), altrimenti dal Bridge (/desktop/new), che la apre in Desktop quando ha finito.
+// Ritorna come è partita, per la notifica.
+async function startSession($: Dollar, prompt: string, name: string): Promise<'annidata' | 'bridge'> {
+  const tools = await $.tool.list().catch(() => [])
+  if (tools.some(t => t.name === START_SESSION)) {
+    try {
+      const background =
+        `Avviata dal pannello Ykan (mod ykan-board) della sessione su questo progetto. ` +
+        `Lavora in questa cartella condivisa: niente commit, niente cambi di branch; alla fine riassumi cosa hai fatto.`
+      await $.tool.call({
+        tool: START_SESSION,
+        initiation: 'user_asked',
+        context: 'fresh',
+        use_worktree: false,
+        title: name.slice(0, 58),
+        prompt,
+        background,
+      } as never)
+      return 'annidata'
+    } catch {
+      // tool rifiutato: si ripiega sul Bridge
+    }
+  }
+  const dir = await $.session.cwd()
+  await callBridge($, '/desktop/new', { dir, prompt, name })
+  return 'bridge'
+}
+
+const startedText = (how: 'annidata' | 'bridge') =>
+  how === 'annidata' ? 'sessione annidata avviata qui sotto' : 'sessione avviata dal Bridge: si apre in Claude Desktop quando ha finito'
+
+// ▶ sulla card: la passa a una sessione nuova e la sposta in In Progress.
+async function startTask($: Dollar, t: YkanTask) {
+  const p = await read($, project)
+  const pn = await read($, panel)
+  const version = pn?.versions.find(v => v.id === t.version_id)?.name
+  const mode = pn?.modes.find(m => m.id === pn.mode_id)
+  const parts = [
+    `Lavora sulla card Ykan #${t.id} «${t.title}» del progetto ${p}${version ? `, versione ${version}` : ''}.`,
+    t.description && `Descrizione:\n${t.description}`,
+    t.acceptance.length > 0 && `Criteri di accettazione:\n${t.acceptance.map(x => `- ${String(x)}`).join('\n')}`,
+    t.depends_on.length > 0 && `Dipende da: ${t.depends_on.map(String).join(', ')}`,
+    mode && `Modalità di lavoro: ${mode.name} — ${mode.description}`,
+    'Se ti serve il testo completo usa get_task. Non fare commit: alla fine riassumi cosa hai fatto e cosa resta da provare.',
+  ]
+  try {
+    const how = await startSession($, parts.filter(Boolean).join('\n\n'), `#${t.id} ${t.title}`)
+    await callYkan($, 'move_task', { id: t.id, column: 'In Progress', ...(p ? { project: p } : {}) }).catch(() => undefined)
+    $.ui.toast(`▶ #${t.id}: ${startedText(how)}`)
+  } catch (err) {
+    $.ui.toast(`Sessione non avviata: ${msg(err)}`)
+  }
+  await refresh($)
+}
+
+// Come il menu 📚 della board: la skill ykan-docs per i quattro documenti suoi, un prompt libero per gli altri.
+const DOC_KIND: Record<string, string> = {
+  'documentazione.md': 'documentazione', 'struttura.md': 'struttura', 'changelog.md': 'changelog', 'readme.md': 'readme',
+}
+
+async function updateDoc($: Dollar, path: string) {
+  const kind = DOC_KIND[path.toLowerCase()]
+  const prompt = kind
+    ? `Usa la skill ykan-docs con argomento "${kind}": crea o aggiorna ${path} del progetto in questa cartella leggendo il codice. Non fare commit.`
+    : `Aggiorna il file ${path} del progetto in questa cartella perché corrisponda al codice attuale: leggi il codice, cambia solo ciò che è superato, mantieni stile e struttura del file. Non fare commit.`
+  try {
+    const how = await startSession($, prompt, `Aggiorna ${path}`)
+    $.ui.toast(`📚 ${path}: ${startedText(how)}`)
+  } catch (err) {
+    $.ui.toast(`Aggiornamento non avviato: ${msg(err)}`)
+  }
+}
+
 const isDone = (t: YkanTask) => /done/i.test(t.column)
 
 function ago(ms: number): string {
@@ -386,25 +462,52 @@ export const register: Register = on => {
       )
     }
 
+    // Clic sul titolo: la card si apre in loco con descrizione, criteri e azioni.
     const cardRow = (t: YkanTask) => {
       const isActive = a?.id === t.id
+      const key = `card:${t.id}`
+      const isExpanded = isOpen(key, false)
       return (
-        <Box key={`row-${t.id}`} flexDirection="row" alignItems="center" columnGap={1} paddingLeft={2} {...fillOf(e.surface, isActive)}>
-          {dotOf(els, e.surface, t.priority, PRIO_LABEL[t.priority] ?? t.priority)}
-          <Box flexGrow={1} flexShrink={1}>
-            <Button
-              key={`act-${t.id}`}
-              plain
-              {...quiet}
-              onPress={() => setActive($, isActive ? null : { id: t.id, title: t.title, project: p ?? '' })}
-            >
-              {isActive ? <Text bold>{cut(t.title, width - 18)}</Text> : cut(t.title, width - 18)}
-            </Button>
+        <Box key={`card-${t.id}`} flexDirection="column">
+          <Box key={`row-${t.id}`} flexDirection="row" alignItems="center" columnGap={1} paddingLeft={2} {...fillOf(e.surface, isActive || isExpanded)}>
+            {dotOf(els, e.surface, t.priority, PRIO_LABEL[t.priority] ?? t.priority)}
+            <Box flexGrow={1} flexShrink={1}>
+              <Button key={`exp-${t.id}`} plain {...quiet} onPress={() => toggle(key, isExpanded)}>
+                {isActive || isExpanded ? <Text bold>{cut(t.title, width - 22)}</Text> : cut(t.title, width - 22)}
+              </Button>
+            </Box>
+            <Box flexDirection="row" columnGap={1} {...hoverOnly}>
+              <Button key={`play-${t.id}`} plain dimColor label="▶" onPress={() => startTask($, t)} />
+              <Button key={`done-${t.id}`} plain dimColor label="✓" onPress={() => markDone($, t.id)} />
+            </Box>
+            <Text dimColor tabular>{isActive ? 'attiva' : `#${t.id}`}</Text>
           </Box>
-          <Box flexDirection="row" {...hoverOnly}>
-            <Button key={`done-${t.id}`} plain dimColor label="✓ Done" onPress={() => markDone($, t.id)} />
-          </Box>
-          <Text dimColor tabular>{isActive ? 'attiva' : `#${t.id}`}</Text>
+          {isExpanded && (
+            <Box key={`det-${t.id}`} flexDirection="column" paddingLeft={5} paddingRight={1} marginBottom={1}>
+              <Text dimColor>
+                #{t.id} · {t.column} · {PRIO_LABEL[t.priority] ?? t.priority}
+              </Text>
+              {t.description ? <Text>{t.description}</Text> : <Text dimColor>Nessuna descrizione.</Text>}
+              {t.acceptance.length > 0 && (
+                <Box key={`acc-${t.id}`} flexDirection="column" marginTop={1}>
+                  <Text bold>Criteri di accettazione</Text>
+                  {t.acceptance.map((x, i) => (
+                    <Text key={`acc-${t.id}-${i}`}>☐ {String(x)}</Text>
+                  ))}
+                </Box>
+              )}
+              {t.depends_on.length > 0 && <Text dimColor>Dipende da: {t.depends_on.map(String).join(', ')}</Text>}
+              <Box key={`btns-${t.id}`} flexDirection="row" columnGap={1} marginTop={1}>
+                <Button key={`go-${t.id}`} variant="primary" label="▶ Avvia sessione" onPress={() => startTask($, t)} />
+                <Button
+                  key={`act-${t.id}`}
+                  label={isActive ? 'Disattiva' : 'Attiva qui'}
+                  onPress={() => setActive($, isActive ? null : { id: t.id, title: t.title, project: p ?? '' })}
+                />
+                <Button key={`fin-${t.id}`} label="✓ Done" onPress={() => markDone($, t.id)} />
+              </Box>
+            </Box>
+          )}
         </Box>
       )
     }
@@ -464,7 +567,7 @@ export const register: Register = on => {
         </Box>
         {err && <Text color="error">{err}</Text>}
 
-        {pn && section('cards', 'Card', `${current ? current.name + ' · ' : ''}${openCards.length} aperte`, true)}
+        {pn && section('cards', 'Card', current ? `${current.name}: ${openCards.filter(t => t.version_id === current.id).length} aperte · ${openCards.length} in tutto` : `${openCards.length} aperte`, true)}
         {pn && isOpen('cards', true) && pn.versions.map(versionBlock)}
 
         {d.length > 0 && section('docs', 'Documentazione', staleCount ? `${staleCount} da aggiornare` : 'aggiornata', true)}
@@ -475,8 +578,11 @@ export const register: Register = on => {
               {dotOf(els, e.surface, docKind(f), f.exists ? (f.isStale ? 'Indietro rispetto al codice' : 'Aggiornata') : 'Manca')}
               <Box flexGrow={1} flexShrink={1}>
                 <Button key={`doc-${f.path}`} plain {...quiet} onPress={() => f.exists && openDoc($, f.path)}>
-                  {cut(f.path, width - 16)}
+                  {cut(f.path, width - 24)}
                 </Button>
+              </Box>
+              <Box flexDirection="row" {...onHoverOnly(e.surface)}>
+                <Button key={`upd-${f.path}`} plain dimColor label={f.exists ? '↻ Aggiorna' : '+ Crea'} onPress={() => updateDoc($, f.path)} />
               </Box>
               <Text dimColor tabular>{f.exists ? ago(f.mtimeMs) : 'manca'}</Text>
             </Box>
