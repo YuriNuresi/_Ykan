@@ -129,12 +129,19 @@ async function loadDocs($: Dollar, files: string[]): Promise<DocFile[]> {
   } catch {
     // non è un repo git
   }
-  const entries = await $.fs.list(cwd).catch(() => [])
-  return files.map(path => {
-    const hit = entries.find(e => e.name.toLowerCase() === path.toLowerCase())
-    const mtimeMs = hit?.mtimeMs ?? 0
-    return { path, exists: !!hit, mtimeMs, isStale: !!hit && lastCommit - mtimeMs > STALE_MS }
+  const entries = await $.fs.list(cwd).catch(err => {
+    $.ui.log(`ykan-board: cartella ${cwd} non letta: ${msg(err)}`)
+    return []
   })
+  return Promise.all(
+    files.map(async path => {
+      const hit = entries.find(e => e.name.toLowerCase() === path.toLowerCase())
+      // Se l'elenco della cartella non ha il file, si chiede del file da solo (senza data).
+      const exists = !!hit || (await $.fs.exists(`${cwd}/${path}`).catch(() => false))
+      const mtimeMs = hit?.mtimeMs ?? 0
+      return { path, exists, mtimeMs, isStale: !!hit && lastCommit > 0 && lastCommit - mtimeMs > STALE_MS }
+    }),
+  )
 }
 
 async function refresh($: Dollar) {
@@ -576,6 +583,8 @@ export const register: Register = on => {
 
     const docKind = (f: DocFile) => (!f.exists ? 'missing' : f.isStale ? 'stale' : 'ok')
     const staleCount = d.filter(f => !f.exists || f.isStale).length
+    // Un progetto senza versioni vive nella versione attuale, implicita: le card hanno version_id vuoto.
+    const versions = pn && pn.versions.length > 0 ? pn.versions : [{ id: '', name: 'Attuale' }]
     const current = pn?.versions[0]
 
     return (
@@ -605,7 +614,7 @@ export const register: Register = on => {
         {err && <Text color="error">{err}</Text>}
 
         {pn && section('cards', 'Card', current ? `${current.name}: ${openCards.filter(t => t.version_id === current.id).length} aperte · ${openCards.length} in tutto` : `${openCards.length} aperte`, true)}
-        {pn && isOpen('cards', true) && pn.versions.map(versionBlock)}
+        {pn && isOpen('cards', true) && versions.map(versionBlock)}
 
         {d.length > 0 && section('docs', 'Documentazione', staleCount ? `${staleCount} da aggiornare` : 'aggiornata', true)}
         {d.length > 0 &&
@@ -621,7 +630,7 @@ export const register: Register = on => {
               <Box flexDirection="row" {...onHoverOnly(e.surface)}>
                 <Button key={`upd-${f.path}`} plain dimColor label={f.exists ? '↻ Aggiorna' : '+ Crea'} onPress={() => updateDoc($, f.path)} />
               </Box>
-              <Text dimColor tabular>{f.exists ? ago(f.mtimeMs) : 'manca'}</Text>
+              <Text dimColor tabular>{!f.exists ? 'manca' : f.mtimeMs ? ago(f.mtimeMs) : 'c\'è'}</Text>
             </Box>
           ))}
       </Box>
