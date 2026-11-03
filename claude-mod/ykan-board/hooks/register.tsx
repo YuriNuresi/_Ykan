@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ActiveCard, DocFile, Panel, YkanMode, YkanTask } from '../types'
+import type { ActiveCard, DocFile, GitFile, Panel, YkanMode, YkanTask } from '../types'
 
 const PANE = 'ykan-board'
 const TITLE = 'Ykan'
@@ -18,6 +18,9 @@ const busy = atom({ plugin: 'ykan-board', key: 'busy' } as const, null)
 const active = atom({ plugin: 'ykan-board', key: 'active' } as const, null, { shape: 'active-1' })
 const open = atom({ plugin: 'ykan-board', key: 'open' } as const, {}, { shape: 'open-1' })
 const pending = atom({ plugin: 'ykan-board', key: 'pending' } as const, null, { shape: 'pending-1' })
+const git = atom({ plugin: 'ykan-board', key: 'git' } as const, null, { shape: 'git-1' })
+const diffs = atom({ plugin: 'ykan-board', key: 'diffs' } as const, {}, { shape: 'diffs-1' })
+const loading = atom({ plugin: 'ykan-board', key: 'loading' } as const, true)
 
 type Dollar = EngineInterface
 
@@ -144,7 +147,64 @@ async function loadDocs($: Dollar, files: string[]): Promise<DocFile[]> {
   )
 }
 
+// File ancora da committare, con righe aggiunte/tolte rispetto a HEAD. null = non è un repo git.
+async function loadGit($: Dollar): Promise<GitFile[] | null> {
+  const cwd = await $.session.cwd()
+  const status = await $.process.run(['git', 'status', '--porcelain', '-uall'], { cwd }).catch(() => null)
+  if (!status || status.exitCode !== 0) return null
+  const numstat = await $.process.run(['git', 'diff', '--numstat', 'HEAD'], { cwd }).catch(() => null)
+  const counts = new Map<string, [number, number]>()
+  for (const line of (numstat?.stdout ?? '').split('\n')) {
+    const [a, d, path] = line.split('\t')
+    if (path) counts.set(path, [Number(a) || 0, Number(d) || 0])
+  }
+  return status.stdout
+    .split('\n')
+    .filter(l => l.length > 3)
+    .map(l => {
+      const path = l.slice(3).replace(/^.* -> /, '').replace(/^"|"$/g, '')
+      const [add, del] = counts.get(path) ?? [0, 0]
+      return { path, status: l.slice(0, 2).trim(), add, del }
+    })
+}
+
+const DIFF_LINES = 80
+
+// Diff di un file, caricata al primo clic. I file nuovi non hanno diff: si mostrano le prime righe.
+async function toggleDiff($: Dollar, f: GitFile) {
+  const now = await read($, diffs)
+  if (f.path in now) {
+    const { [f.path]: _, ...rest } = now
+    return update($, diffs, () => rest)
+  }
+  const cwd = await $.session.cwd()
+  let text: string
+  if (f.status === '??') {
+    const body = await $.fs.read(`${cwd}/${f.path}`).catch(() => '')
+    text = body.split('\n').slice(0, DIFF_LINES).map(l => '+' + l).join('\n')
+  } else {
+    const r = await $.process.run(['git', 'diff', '--no-color', '-U2', 'HEAD', '--', f.path], { cwd }).catch(() => null)
+    text = (r?.stdout ?? '')
+      .split('\n')
+      .filter(l => !/^(diff --git|index |--- |\+\+\+ )/.test(l))
+      .join('\n')
+  }
+  await update($, diffs, d => ({ ...d, [f.path]: text || '(nessuna riga modificata)' }))
+}
+
+// Git e Ykan si caricano in parallelo: ogni sezione compare appena ha i suoi dati.
 async function refresh($: Dollar) {
+  await Promise.all([refreshGit($), refreshYkan($)])
+  await update($, loading, () => false)
+}
+
+async function refreshGit($: Dollar) {
+  const g = await loadGit($).catch(() => null)
+  await update($, git, () => g)
+  await update($, diffs, () => ({}))
+}
+
+async function refreshYkan($: Dollar) {
   try {
     const p = await detectProject($)
     await update($, project, () => p)
@@ -426,13 +486,14 @@ const PRIO_LABEL: Record<string, string> = { high: 'Priorità alta', medium: 'Pr
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    // Prima il pannello (vuoto, con "caricamento…"), poi i dati.
+    await $.ui.open({ id: PANE, title: TITLE })
+    void refresh($)
+    $.clock.every(60_000, () => void refresh($))
     await $.command.register({
       name: 'ykan',
       description: 'Pannello Ykan del progetto (args: progetto <nome> | auto)',
     })
-    void refresh($)
-    $.clock.every(60_000, () => void refresh($))
-    void $.ui.open({ id: PANE, title: TITLE })
 
     return next(e)
   })
@@ -482,6 +543,17 @@ export const register: Register = on => {
     const a = await read($, active)
     const opened = await read($, open)
     const d = await read($, docs)
+    const g = await read($, git)
+    const shownDiffs = await read($, diffs)
+    const isLoading = await read($, loading)
+    const wait = (key: string, title: string) => (
+      <Box key={`wait-${key}`} flexDirection="row" columnGap={1} marginTop={1}>
+        <Box flexGrow={1}>
+          <Text bold>{title}</Text>
+        </Box>
+        <Text dimColor>caricamento…</Text>
+      </Box>
+    )
     const working = await read($, busy)
     const width = e.props.bodyColumns ?? 40
     const cut = (s: string, room: number) => (s.length > room ? s.slice(0, Math.max(1, room - 1)) + '…' : s)
@@ -613,7 +685,9 @@ export const register: Register = on => {
         </Box>
         {err && <Text color="error">{err}</Text>}
 
-        {pn && section('cards', 'Card', current ? `${current.name}: ${openCards.filter(t => t.version_id === current.id).length} aperte · ${openCards.length} in tutto` : `${openCards.length} aperte`, true)}
+        {!pn && !err && isLoading && wait('cards', 'Task')}
+        {!pn && !err && isLoading && wait('docs', 'Documentazione')}
+        {pn && section('cards', 'Task', current ? `${current.name}: ${openCards.filter(t => t.version_id === current.id).length} aperte · ${openCards.length} in tutto` : `${openCards.length} aperte`, true)}
         {pn && isOpen('cards', true) && versions.map(versionBlock)}
 
         {d.length > 0 && section('docs', 'Documentazione', staleCount ? `${staleCount} da aggiornare` : 'aggiornata', true)}
@@ -633,6 +707,50 @@ export const register: Register = on => {
               <Text dimColor tabular>{!f.exists ? 'manca' : f.mtimeMs ? ago(f.mtimeMs) : 'c\'è'}</Text>
             </Box>
           ))}
+
+        {!g && isLoading && wait('git', 'Git')}
+        {g && section('git', 'Git',g.length ? `${g.length} da committare` : 'tutto committato', true)}
+        {g &&
+          isOpen('git', true) &&
+          g.map(f => {
+            const shown = shownDiffs[f.path]
+            return (
+              <Box key={`git-${f.path}`} flexDirection="column">
+                <Box flexDirection="row" alignItems="center" columnGap={1} paddingLeft={2} {...fillOf(e.surface, shown !== undefined)}>
+                  <Text dimColor>{shown !== undefined ? '▾' : '▸'}</Text>
+                  <Box flexGrow={1} flexShrink={1}>
+                    <Button key={`gbtn-${f.path}`} plain {...quiet} onPress={() => toggleDiff($, f)}>
+                      {cut(f.path, width - 20)}
+                    </Button>
+                  </Box>
+                  {f.status === '??' ? (
+                    <Text color="success">nuovo</Text>
+                  ) : (
+                    <Text tabular>
+                      <Text color="success">+{f.add}</Text> <Text color="error">-{f.del}</Text>
+                    </Text>
+                  )}
+                </Box>
+                {shown !== undefined && (
+                  <Box key={`gdiff-${f.path}`} flexDirection="column" paddingLeft={4}>
+                    {shown
+                      .split('\n')
+                      .slice(0, DIFF_LINES)
+                      .map((l, i) => (
+                        <Text
+                          key={`gl-${f.path}-${i}`}
+                          color={l.startsWith('+') ? 'success' : l.startsWith('-') ? 'error' : undefined}
+                          dimColor={l.startsWith('@@') || (!l.startsWith('+') && !l.startsWith('-'))}
+                        >
+                          {cut(l || ' ', width - 4)}
+                        </Text>
+                      ))}
+                    {shown.split('\n').length > DIFF_LINES && <Text dimColor>… altre righe</Text>}
+                  </Box>
+                )}
+              </Box>
+            )
+          })}
       </Box>
     )
   })
