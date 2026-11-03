@@ -1451,7 +1451,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_GET['api'])) {
 
     // Azioni che toccano il server (file, temi, configurazione): solo il proprietario.
     $ownerOnly = ['storage_info', 'save_env_dir', 'save_theme', 'delete_theme', 'analyze_project', 'scan_todos',
-        'list_project_files', 'claude_execute', 'pm_list', 'pm_read', 'pm_prd', 'pm_epic', 'pm_breakdown'];
+        'list_project_files', 'claude_execute', 'pm_list', 'pm_read', 'pm_prd', 'pm_epic', 'pm_breakdown', 'skanno_status', 'skanno_issues'];
     if (in_array($action, $ownerOnly, true) && !ykanIsOwner()) {
         http_response_code(403);
         echo json_encode(['success' => false, 'error' => 'Funzione disponibile solo al proprietario di questo Ykan.']);
@@ -3077,6 +3077,89 @@ Rispondi SOLO con JSON: {\"mode_id\":\"id oppure null\",\"reason\":\"una frase i
 
             // Status of several GitHub repos at once (last push, visibility, open issues/PRs).
             // Uses the configured token when present; public repos also work without it.
+            // Ultimo report Skanno per ogni progetto con URL: stessa base dati, tabella sk_scans.
+            // Stesso ambito di Skanno (sk_ext_scope): il dominio, o dominio/projects/<nome>.
+            'skanno_status' => (function() use ($data) {
+                $pdo = ykanDb();
+                if (!$pdo) return ['success' => true, 'lanes' => (object)[]];
+                $cols = 'report_id, grade, percent, fail_count, warning_count, created_at';
+                $byProject = $pdo->prepare("SELECT {$cols} FROM sk_scans WHERE host = ? AND url LIKE ?
+                    ORDER BY created_at DESC LIMIT 1");
+                $byHost = $pdo->prepare("SELECT {$cols} FROM sk_scans WHERE host = ? AND url NOT LIKE '%/projects/%'
+                    ORDER BY created_at DESC LIMIT 1");
+                $out = [];
+                foreach ($data['swimlanes'] ?? [] as $lane) {
+                    $url = (string)($lane['url'] ?? '');
+                    $host = strtolower((string)parse_url($url, PHP_URL_HOST));
+                    if ($host === '') continue;
+                    if (preg_match('#^/projects/([^/]+)#i', (string)parse_url($url, PHP_URL_PATH), $m)) {
+                        $scope = $host . '/projects/' . strtolower($m[1]);
+                        $byProject->execute([$host, '%://' . $scope . '%']);
+                        $row = $byProject->fetch(PDO::FETCH_ASSOC);
+                    } else {
+                        $scope = $host;
+                        $byHost->execute([$host]);
+                        $row = $byHost->fetch(PDO::FETCH_ASSOC);
+                    }
+                    if ($row) $out[$lane['id']] = $row + ['host' => $scope];
+                }
+                return ['success' => true, 'lanes' => (object)$out];
+            })(),
+            // Test falliti (critici/alti) dell'ultimo report Skanno del progetto, con i testi
+            // del registro di Skanno; esclusi quelli che hanno già un task [skanno:<id>].
+            'skanno_issues' => (function() use ($data, $input) {
+                $pdo = ykanDb();
+                $lane = null;
+                foreach ($data['swimlanes'] ?? [] as $l) if ($l['id'] === ($input['lane_id'] ?? '')) $lane = $l;
+                if (!$pdo || !$lane) return ['success' => false, 'error' => 'Progetto o database non disponibile'];
+                $skInc = dirname(__DIR__) . '/skanno/inc/';
+                if (!defined('SK_CHECKS') && is_file($skInc . 'checks.php')) require_once $skInc . 'checks.php';
+                if (!defined('SK_CHECK_META') && is_file($skInc . 'checks-registry.php')) require_once $skInc . 'checks-registry.php';
+                $checks = defined('SK_CHECKS') ? array_column(SK_CHECKS, null, 'id') : [];
+                $meta = defined('SK_CHECK_META') ? SK_CHECK_META : [];
+
+                $url = (string)($lane['url'] ?? '');
+                $host = strtolower((string)parse_url($url, PHP_URL_HOST));
+                if (preg_match('#^/projects/([^/]+)#i', (string)parse_url($url, PHP_URL_PATH), $m)) {
+                    $stmt = $pdo->prepare("SELECT report_id, grade, percent, results_json, created_at FROM sk_scans
+                        WHERE host = ? AND url LIKE ? ORDER BY created_at DESC LIMIT 1");
+                    $stmt->execute([$host, '%://' . $host . '/projects/' . strtolower($m[1]) . '%']);
+                } else {
+                    $stmt = $pdo->prepare("SELECT report_id, grade, percent, results_json, created_at FROM sk_scans
+                        WHERE host = ? AND url NOT LIKE '%/projects/%' ORDER BY created_at DESC LIMIT 1");
+                    $stmt->execute([$host]);
+                }
+                $row = $stmt->fetch(PDO::FETCH_ASSOC);
+                if (!$row) return ['success' => false, 'error' => 'Nessun report Skanno per questo progetto: lancia prima 🔍'];
+
+                $done = [];
+                foreach ($data['cards'] ?? [] as $c) {
+                    if (($c['swimlane_id'] ?? '') !== $lane['id']) continue;
+                    if (preg_match_all('/\[skanno:([\w-]+)\]/', (string)($c['description'] ?? ''), $mm)) {
+                        foreach ($mm[1] as $id) $done[$id] = true;
+                    }
+                }
+                $report = json_decode((string)$row['results_json'], true) ?: [];
+                $rank = ['critical' => 0, 'high' => 1];
+                $domainCats = ['cat_email_dns', 'cat_hosting'];
+                $issues = [];
+                foreach ($report['results'] ?? [] as $id => $r) {
+                    if (($r['status'] ?? '') !== 'fail' || isset($done[$id])) continue;
+                    $sev = $checks[$id]['severity'] ?? 'medium';
+                    if (!isset($rank[$sev])) continue;
+                    $mt = $meta[$id] ?? [];
+                    $issues[] = [
+                        'id' => $id, 'severity' => $sev,
+                        'title' => $mt['title'] ?? $id,
+                        'detail' => (string)($r['detail'] ?? ''),
+                        'why' => $mt['why'] ?? '', 'how_to_fix' => $mt['how_to_fix'] ?? '', 'ref' => $mt['ref'] ?? '',
+                        'domain' => in_array($checks[$id]['cat'] ?? '', $domainCats, true),
+                    ];
+                }
+                usort($issues, fn($a, $b) => [$rank[$a['severity']], $a['domain']] <=> [$rank[$b['severity']], $b['domain']]);
+                return ['success' => true, 'issues' => $issues, 'already' => count($done),
+                    'report' => ['id' => $row['report_id'], 'grade' => $row['grade'], 'percent' => $row['percent'], 'created_at' => $row['created_at']]];
+            })(),
             'github_repo_status' => (function() use ($data, $input) {
                 $token = ykanGithubToken($data);
                 $out = [];
@@ -5494,6 +5577,19 @@ $dataJson = json_encode(ykanPublicData($data));
         </div>
     </div>
 
+    <!-- Skanno: test falliti dell'ultimo report → task da creare -->
+    <div id="skannoModal" class="modal-overlay">
+        <div class="modal" style="max-width:680px">
+            <h2>🔍 Skanno — <span id="skannoName"></span></h2>
+            <div id="skannoHead" style="font-size:12px;color:var(--text2);margin-bottom:10px"></div>
+            <div id="skannoList" style="max-height:55vh;overflow:auto"></div>
+            <div class="modal-actions">
+                <button type="button" class="btn" onclick="closeSkanno()">Chiudi</button>
+                <button type="button" class="btn btn-primary" id="skannoGo" onclick="skannoCreate()">Crea task</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Ambito Stable (Focus): scegli a mano quali task aperti mancano per la prossima versione stable -->
     <div id="stableScopeModal" class="modal-overlay">
         <div class="modal" style="max-width:560px;width:92vw;max-height:85vh;display:flex;flex-direction:column">
@@ -5773,7 +5869,7 @@ $dataJson = json_encode(ykanPublicData($data));
             });
             if (res.status === 401 && YKAN_USER) { location.reload(); return { success: false }; } // sessione scaduta: torna alla pagina di accesso
             const result = await res.json();
-            const silentActions = ['get_data', 'gemini_analyze', 'ai_status', 'claude_execute', 'claude_status', 'list_themes', 'burndown_data', 'loose_ends', 'link_session', 'session_state', 'github_repo_status', 'bridge_list', 'bridge_pair_code', 'memory_review_get', 'memory_snapshot_save', 'memory_proposal_state', 'memory_proposals_save', 'claude_news'];
+            const silentActions = ['get_data', 'gemini_analyze', 'ai_status', 'claude_execute', 'claude_status', 'list_themes', 'burndown_data', 'loose_ends', 'link_session', 'session_state', 'github_repo_status', 'bridge_list', 'bridge_pair_code', 'memory_review_get', 'memory_snapshot_save', 'memory_proposal_state', 'memory_proposals_save', 'claude_news', 'skanno_status', 'skanno_issues'];
             if (result.success) {
                 if (!silentActions.includes(action)) {
                     toast('Salvato', 'success');
@@ -5786,6 +5882,101 @@ $dataJson = json_encode(ykanPublicData($data));
             toast('Errore: ' + e.message, 'error');
             return { success: false, error: e.message };
         }
+    }
+
+    // === SKANNO ===
+    // 🔍 apre il sito con #skanno-auto: l'extension Skanno lo scansiona e passa al report.
+    // Il voto torna dal DB (sk_scans) al rientro su questa scheda.
+    const SKANNO_REPORT = 'https://portale3d.it/projects/skanno/report.php?id=';
+    let skannoStatus = {};
+
+    function skannoHeaderHtml(lane) {
+        const url = safeUrl(lane.url);
+        if (!url || !YKAN_OWNER) return '';
+        const s = skannoStatus[lane.id];
+        const btn = `<span title="Scansiona con Skanno (serve l'extension in Chrome)" onclick="event.stopPropagation();skannoScan('${lane.id}')" style="cursor:pointer;font-size:13px">🔍</span>`;
+        if (!s) return btn;
+        const days = Math.floor((Date.now() - new Date(s.created_at.replace(' ', 'T')).getTime()) / 86400000);
+        const when = days <= 0 ? 'oggi' : days === 1 ? 'ieri' : `${days} giorni fa`;
+        const color = /[AB]/.test(s.grade) ? '#22c55e' : s.grade === 'C' ? '#eab308' : '#ef4444';
+        return btn + `<span onclick="event.stopPropagation();openSkanno('${lane.id}')"
+            title="Skanno ${escHtml(s.host)}: ${s.percent}% · ${s.fail_count} falliti · ${s.warning_count} avvisi · ${when} — clic: problemi e task"
+            style="cursor:pointer;font-size:11px;font-weight:700;padding:1px 6px;border-radius:8px;border:1px solid ${color};color:${color}">${escHtml(s.grade)} ${s.percent}%</span>`;
+    }
+
+    // Problemi dell'ultimo report → task (label Claude, marcatore [skanno:<id>] contro i doppioni)
+    let skannoLane = null, skannoIssues = [];
+
+    async function openSkanno(laneId) {
+        const lane = boardData.swimlanes.find(l => l.id === laneId);
+        if (!lane) return;
+        skannoLane = lane; skannoIssues = [];
+        document.getElementById('skannoName').textContent = lane.name;
+        document.getElementById('skannoHead').textContent = 'Carico il report…';
+        document.getElementById('skannoList').innerHTML = '';
+        document.getElementById('skannoGo').disabled = true;
+        document.getElementById('skannoModal').classList.add('active');
+        const res = await api('skanno_issues', { lane_id: laneId });
+        if (!res.success) { document.getElementById('skannoHead').textContent = '⚠️ ' + (res.error || 'Errore'); return; }
+        skannoIssues = res.issues;
+        const r = res.report;
+        document.getElementById('skannoHead').innerHTML = `Report <b>${escHtml(r.grade)} ${r.percent}%</b> del ${escHtml(r.created_at)} ·
+            <a href="${SKANNO_REPORT}${encodeURIComponent(r.id)}" target="_blank" rel="noopener noreferrer">apri il report</a> ·
+            ${skannoIssues.length} test critici/alti falliti${res.already ? ` · ${res.already} già con un task` : ''}`;
+        const sevChip = s => `<span style="font-size:10px;font-weight:700;padding:0 5px;border-radius:6px;color:#fff;background:${s === 'critical' ? '#ef4444' : '#f97316'}">${s === 'critical' ? 'CRITICO' : 'ALTO'}</span>`;
+        document.getElementById('skannoList').innerHTML = skannoIssues.length ? skannoIssues.map((x, i) => `
+            <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 4px;border-bottom:1px solid var(--border);font-size:13px">
+                <input type="checkbox" data-i="${i}" ${x.domain ? '' : 'checked'} style="width:auto;margin-top:3px">
+                <span>${sevChip(x.severity)} <b>${escHtml(x.title)}</b>${x.domain ? ' <span style="font-size:11px;color:var(--text2)">· di dominio, vale per tutto il sito</span>' : ''}<br>
+                <span style="color:var(--text2);font-size:12px">${escHtml(x.detail || x.why)}</span></span>
+            </label>`).join('') : '<div style="font-size:13px">Nessun problema critico o alto da trasformare in task. 🎉</div>';
+        document.getElementById('skannoGo').disabled = !skannoIssues.length;
+    }
+
+    function closeSkanno() { document.getElementById('skannoModal').classList.remove('active'); skannoLane = null; }
+
+    async function skannoCreate() {
+        if (!skannoLane) return;
+        const picked = [...document.querySelectorAll('#skannoList input:checked')].map(el => skannoIssues[+el.dataset.i]);
+        if (!picked.length) return toast('Nessun problema selezionato', 'error');
+        const label = boardData.labels.find(l => l.name.toLowerCase() === 'claude');
+        const go = document.getElementById('skannoGo');
+        go.disabled = true;
+        let made = 0;
+        for (const x of picked) {
+            const description = [
+                x.detail && `**Rilevato:** ${x.detail}`,
+                x.why && `**Perché conta:** ${x.why}`,
+                x.how_to_fix && `**Come sistemare:** ${x.how_to_fix}`,
+                x.ref && `Riferimento: ${x.ref}`,
+                `[skanno:${x.id}]`
+            ].filter(Boolean).join('\n\n');
+            const res = await fetch('?api=add_card', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ title: 'Skanno: ' + x.title, description, swimlane_id: skannoLane.id,
+                    priority: x.severity === 'critical' ? 'high' : 'medium', label_id: label ? label.id : null }) })
+                .then(r => r.json()).catch(() => ({}));
+            if (res.success && res.card) { boardData.cards.push(res.card); made++; }
+        }
+        render();
+        toast(`${made} task creati da Skanno`, made === picked.length ? 'success' : 'error');
+        closeSkanno();
+    }
+
+    function skannoScan(laneId) {
+        const lane = boardData.swimlanes.find(l => l.id === laneId);
+        if (!lane || !safeUrl(lane.url)) return;
+        window.open(safeUrl(lane.url).replace(/#.*$/, '') + '#skanno-auto', '_blank');
+        toast('Scansione avviata nella nuova scheda: il voto arriva qui quando torni', 'success');
+    }
+
+    async function skannoLoad() {
+        if (!YKAN_OWNER) return;
+        const res = await api('skanno_status');
+        if (!res.success) return;
+        const next = res.lanes || {};
+        if (JSON.stringify(next) === JSON.stringify(skannoStatus)) return;
+        skannoStatus = next;
+        render();
     }
 
     // === TOAST ===
@@ -5818,6 +6009,7 @@ $dataJson = json_encode(ykanPublicData($data));
                         ${lane.path ? `<span class="swimlane-link" title="Linked to folder: ${escHtml(lane.path)}" onclick="event.stopPropagation();openProjectsModal('${lane.id}')" style="cursor:pointer;font-size:13px">🔗</span>` : ''}
                         ${lane.local_path ? `<span title="Sessioni Claude Code locali" onclick="event.stopPropagation();openSessionsModal('${lane.id}')" style="cursor:pointer;font-size:13px">🕒</span>` : ''}
                         ${lane.local_path ? `<span title="Apri terminale locale" onclick="event.stopPropagation();openTerminalModal('${lane.id}')" style="cursor:pointer;font-size:13px">🖥️</span>` : ''}
+                        ${skannoHeaderHtml(lane)}
                         ${(lane.doc_files && lane.doc_files.length) ? `<span title="${lane.doc_files.length} file di documentazione assegnati" style="font-size:12px;cursor:pointer" onclick="event.stopPropagation();openDocsModal('${lane.id}')">📄${lane.doc_files.length}</span>` : ''}
                         <button type="button" class="ctx-btn" title="Azioni (anche col tasto destro)" onclick="ctxFromButton(event)"><i class="ti ti-tool" aria-hidden="true"></i></button>
                     </div>
@@ -13206,6 +13398,10 @@ ${epicRows}</div>`);
     // pannello terminale sempre presente in fondo; a DOM completo perché il <template> del changelog sta dopo lo script
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', termInit);
     else termInit();
+
+    // voto Skanno nell'header: all'avvio e quando si torna su Ykan dopo una scansione
+    skannoLoad();
+    window.addEventListener('focus', () => skannoLoad());
 
     // Enter key for Gemini custom input
     document.getElementById('geminiCustom').addEventListener('keypress', (e) => {
