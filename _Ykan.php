@@ -318,7 +318,7 @@ const YKAN_RELAY_PATHS = ['/sessions', '/session', '/reviews', '/git', '/claude/
     '/claude/skill/write', '/claude/skill/override', '/claude/skill/copy', '/claude/plugins', '/claude/plugins/toggle',
     '/rc', '/rc/start', '/rc/stop', '/rc/answer', '/rc/autostart',
     '/claude/context', '/claude/context/project', '/claude/mode', '/claude/mode/apply', '/claude/mode/clear', '/claude/mode/suggest', '/git/changes', '/git/diff', '/git/commit', '/git/test', '/git/ai', '/claude/scheduled', '/claude/scheduled/write', '/lanes/paths', '/docs/status', '/claude/providers', '/claude/providers/delete', '/claude/providers/apply', '/claude/providers/test', '/ollama/models',
-    '/desktop-archive', '/desktop/new', '/desktop/resume', '/loop/start'];
+    '/desktop-archive', '/desktop/new', '/desktop/resume', '/loop/start', '/loop/queue'];
 const YKAN_RELAY_WAIT_SECS = 25; // quanto la board aspetta la risposta del PC
 const YKAN_POLL_HOLD_SECS = 8;   // quanto una ?bridge=poll resta aperta se non ci sono comandi
 
@@ -3130,12 +3130,14 @@ Rispondi SOLO con JSON: {\"mode_id\":\"id oppure null\",\"reason\":\"una frase i
                 if ($cur && in_array($cur['state'] ?? '', ['planning', 'running', 'waiting', 'reviewing'], true))
                     return ['success' => false, 'error' => 'Questo loop è già in corso'];
                 $o = (array)($input['options'] ?? []);
+                $queue = preg_match('/^[\w-]{1,40}$/', (string)($input['queue'] ?? '')) ? (string)$input['queue'] : '';
                 $data['loops'][$key] = [
-                    'state' => 'starting', 'desired' => 'running', 'created_at' => date('Y-m-d H:i:s'), 'updated_at' => date('Y-m-d H:i:s'),
+                    'state' => $queue ? 'queued' : 'starting', 'desired' => 'running', 'created_at' => date('Y-m-d H:i:s'), 'updated_at' => date('Y-m-d H:i:s'),
                     'bridge_target' => (string)($input['bridge_target'] ?? 'local'), 'tasks_total' => (int)($input['tasks_total'] ?? 0),
                     'options' => ['deploy' => ($o['deploy'] ?? '') === 'hosting' ? 'hosting' : 'local',
                         'max_five' => max(10, min(100, (int)($o['max_five'] ?? 95))), 'max_week' => max(10, min(100, (int)($o['max_week'] ?? 95)))],
                 ];
+                if ($queue) { $data['loops'][$key]['queue'] = $queue; $data['loops'][$key]['queue_pos'] = (int)($input['queue_pos'] ?? 0); }
                 saveData($data);
                 return ['success' => true, 'loop' => $data['loops'][$key]];
             })(),
@@ -3144,9 +3146,11 @@ Rispondi SOLO con JSON: {\"mode_id\":\"id oppure null\",\"reason\":\"una frase i
                 $want = (string)($input['desired'] ?? '');
                 if (!isset($data['loops'][$key]) || !in_array($want, ['running', 'paused', 'stopped'], true)) return ['success' => false, 'error' => 'loop non valido'];
                 $data['loops'][$key]['desired'] = $want;
-                if ($want === 'running' && in_array($data['loops'][$key]['state'] ?? '', ['paused', 'stopped', 'error'], true)) $data['loops'][$key]['state'] = 'starting';
+                if ($want === 'running' && in_array($data['loops'][$key]['state'] ?? '', ['paused', 'stopped', 'error'], true))
+                    // in coda e mai partito: torna ad aspettare il suo turno
+                    $data['loops'][$key]['state'] = !empty($data['loops'][$key]['queue']) && empty($data['loops'][$key]['order']) ? 'queued' : 'starting';
                 // mai partito sul PC (Bridge spento): si ferma subito, senza aspettare un Bridge che non risponde
-                if ($want !== 'running' && ($data['loops'][$key]['state'] ?? '') === 'starting') $data['loops'][$key]['state'] = $want;
+                if ($want !== 'running' && in_array($data['loops'][$key]['state'] ?? '', ['starting', 'queued'], true)) $data['loops'][$key]['state'] = $want;
                 $data['loops'][$key]['updated_at'] = date('Y-m-d H:i:s');
                 saveData($data);
                 return ['success' => true, 'loop' => $data['loops'][$key]];
@@ -4977,6 +4981,7 @@ $dataJson = json_encode(ykanPublicData($data));
             <h2>Kanban</h2>
             <span style="flex:1"></span>
             <button class="btn btn-primary" onclick="quickAddCard()" title="Aggiungi una card rapidamente">＋ Nuova card</button>
+            <button class="btn" onclick="openLoopQueue()" title="Loop avanzato: più progetti e versioni in coda, uno dopo l'altro">🔁 Loop</button>
             <button class="btn" id="archiveBtn" onclick="toggleArchive()" title="Task archiviati">📦 Archive</button>
             <button class="btn" onclick="exportJSON()" title="Export JSON">📥 JSON</button>
             <button class="btn" onclick="exportCSV()" title="Export CSV">📊 CSV</button>
@@ -5669,6 +5674,18 @@ $dataJson = json_encode(ykanPublicData($data));
         </div>
     </div>
 
+    <!-- Loop avanzato: coda di loop su più progetti/versioni -->
+    <div id="loopQModal" class="modal-overlay">
+        <div class="modal" style="max-width:760px">
+            <h2>🔁 Loop avanzato</h2>
+            <div id="loopQBody" style="font-size:13px"></div>
+            <div class="modal-actions">
+                <button type="button" class="btn" onclick="closeLoopQueue()">Chiudi</button>
+                <button type="button" class="btn btn-primary" id="loopQGo" onclick="loopQueueStart()">▶ Avvia la coda</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Loop di programmazione: configurazione prima del ▶ -->
     <div id="loopModal" class="modal-overlay">
         <div class="modal" style="max-width:560px">
@@ -6005,7 +6022,7 @@ $dataJson = json_encode(ykanPublicData($data));
     // === LOOP DI PROGRAMMAZIONE ===
     // Uno per versione (chiave "<id progetto>|<id versione>"). Lo fa girare il Bridge del PC; qui solo
     // comandi (▶ ⏸ ⏹ ↺) e stato, riletto ogni 20 s mentre c'è un loop attivo.
-    const LOOP_ACTIVE = ['starting', 'planning', 'running', 'waiting', 'reviewing'];
+    const LOOP_ACTIVE = ['starting', 'planning', 'running', 'waiting', 'reviewing', 'queued'];
     let loopKey = null;
 
     // progetti senza versioni: la riga "Attuale" ha id vuoto, nella chiave diventa "attuale"
@@ -6027,6 +6044,11 @@ $dataJson = json_encode(ykanPublicData($data));
         const total = (l.order || []).length || l.tasks_total || 0;
         const progress = total ? `${(l.done || []).length}/${total}` : '';
         const note = escHtml(l.note || '');
+        if (l.state === 'queued') {
+            const pos = Object.values(boardData.loops || {}).filter(x => x.queue === l.queue && x.state === 'queued' && (x.queue_pos || 0) < (l.queue_pos || 0)).length + 1;
+            return `<span class="loop-box" title="Loop avanzato: parte quando finiscono quelli prima">⏳ in coda (${pos}°) ${progress}
+                ${b('⏹', 'Togli dalla coda', 'loopStop')}</span>`;
+        }
         if (LOOP_ACTIVE.includes(l.state)) {
             const wait = l.state === 'waiting' && l.waiting_until
                 ? `⏳ reset alle ${new Date(l.waiting_until * 1000).toLocaleString('it-IT', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`
@@ -6077,14 +6099,8 @@ $dataJson = json_encode(ykanPublicData($data));
         closeLoopModal();
         const c = await api('loop_create', { key, options, tasks_total: tasks.length, bridge_target: bridgeTarget });
         if (!c.success) return;
-        const label = id => (boardData.labels.find(x => x.id === id) || {}).name || '';
-        const seqOf = id => (boardData.cards.find(x => x.id === id) || {}).seq;
         try {
-            const r = await bridgeFetch('/loop/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-                key, dir: lane.local_path, project: lane.name, version: ver.name, options,
-                tasks: tasks.map(t => ({ id: t.id, seq: t.seq, title: t.title, description: t.description || '', priority: t.priority,
-                    label: label(t.label_id), depends_on: (t.depends_on || []).map(d => seqOf(d) || d), acceptance: t.acceptance || [] }))
-            }) });
+            const r = await bridgeFetch('/loop/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(loopBody(key, lane, ver, tasks, options)) });
             const j = await r.json();
             if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
             toast('Loop avviato' + (j.branch ? ' · branch ' + j.branch : ''), 'success');
@@ -6093,6 +6109,129 @@ $dataJson = json_encode(ykanPublicData($data));
             toast('Loop non avviato: ' + e.message + ' (serve il Bridge acceso e collegato)', 'error');
         }
         loopRefresh();
+    }
+
+    function loopBody(key, lane, ver, tasks, options) {
+        const label = id => (boardData.labels.find(x => x.id === id) || {}).name || '';
+        const seqOf = id => (boardData.cards.find(x => x.id === id) || {}).seq;
+        return { key, dir: lane.local_path, project: lane.name, version: ver.name, options,
+            tasks: tasks.map(t => ({ id: t.id, seq: t.seq, title: t.title, description: t.description || '', priority: t.priority,
+                label: label(t.label_id), depends_on: (t.depends_on || []).map(d => seqOf(d) || d), acceptance: t.acceptance || [] })) };
+    }
+
+    // === LOOP AVANZATO ===
+    // Una coda di loop base (progetto · versione) che il Bridge fa girare uno dopo l'altro, ognuno con
+    // la sua sessione principale e le sue opzioni. Ordine = ordine in cui li aggiungi (↑ ↓ per spostarli).
+    let loopQSel = [];
+    const LOOP_FINAL = ['done', 'error', 'stopped'];
+    function loopQueueCurrent() {
+        const ls = Object.entries(boardData.loops || {}).filter(([, l]) => l.queue);
+        const live = ls.filter(([, l]) => !LOOP_FINAL.includes(l.state));
+        if (!live.length) return null;
+        const qid = live.sort((a, b) => String(b[1].created_at).localeCompare(String(a[1].created_at)))[0][1].queue;
+        return { qid, items: ls.filter(([, l]) => l.queue === qid).sort((a, b) => (a[1].queue_pos || 0) - (b[1].queue_pos || 0)) };
+    }
+    function loopQName(key) {
+        const [laneId, vid] = key.split('|');
+        const lane = boardData.swimlanes.find(l => l.id === laneId);
+        const ver = lane && loopVerById(lane, vid);
+        return lane ? escHtml(lane.name) + ' · ' + escHtml(ver ? ver.name : vid) : escHtml(key);
+    }
+    function openLoopQueue() { loopQSel = []; renderLoopQueue(); document.getElementById('loopQModal').classList.add('active'); }
+    function closeLoopQueue() { document.getElementById('loopQModal').classList.remove('active'); }
+    function renderLoopQueue() {
+        const cur = loopQueueCurrent();
+        let h = '';
+        if (cur) {
+            const st = { queued: '⏳ in coda', paused: '⏸ in pausa', stopped: '⏹ fermo', done: '✅ finito', error: '⚠️ errore', waiting: '⏳ aspetta il reset' };
+            h += `<h3 style="margin:0 0 6px">Coda in corso</h3><ol style="margin:0 0 8px 18px;padding:0">` + cur.items.map(([k, l]) =>
+                `<li>${loopQName(k)} — ${st[l.state] || '✳ al lavoro'} ${(l.done || []).length}/${(l.order || []).length || l.tasks_total || 0}${l.failed && l.failed.length ? ' · ' + l.failed.length + ' bloccati' : ''}</li>`).join('') + '</ol>'
+                + `<div style="display:flex;gap:6px;margin-bottom:14px">
+                    <button type="button" class="btn" onclick="loopQueueCmd('paused')">⏸ Pausa</button>
+                    <button type="button" class="btn" onclick="loopQueueResume()">▶ Riprendi</button>
+                    <button type="button" class="btn" onclick="loopQueueCmd('stopped')">⏹ Stop</button>
+                    <button type="button" class="btn" onclick="loopQueueReset()">↺ Azzera</button></div>`;
+        }
+        const avail = [];
+        boardData.swimlanes.filter(l => l.local_path && !l.archived).forEach(lane => laneVersions(lane).forEach(ver => {
+            const key = lane.id + '|' + loopVid(ver), n = loopTasksFor(lane, ver).length, l = loopOf(lane, ver);
+            if (n && !(l && LOOP_ACTIVE.includes(l.state)) && !loopQSel.some(x => x.key === key)) avail.push({ key, n });
+        }));
+        const opt = (x, i) => `<select onchange="loopQSel[${i}].deploy=this.value" style="width:auto"><option value="local"${x.deploy === 'local' ? ' selected' : ''}>Solo in locale</option><option value="hosting"${x.deploy === 'hosting' ? ' selected' : ''}>Carica su hosting</option></select>
+            5h <input type="number" min="10" max="100" value="${x.max_five}" onchange="loopQSel[${i}].max_five=+this.value||95" style="width:58px">
+            sett. <input type="number" min="10" max="100" value="${x.max_week}" onchange="loopQSel[${i}].max_week=+this.value||95" style="width:58px">`;
+        h += `<h3 style="margin:0 0 6px">${cur ? 'Nuova coda (si avvia quando quella in corso è finita o azzerata)' : 'In coda, in quest\'ordine'}</h3>`
+            + (loopQSel.length ? loopQSel.map((x, i) => `<div style="display:flex;gap:6px;align-items:center;margin-bottom:4px;flex-wrap:wrap">
+                <b style="min-width:18px">${i + 1}.</b><span style="flex:1;min-width:160px">${loopQName(x.key)} <span style="color:var(--text2)">(${x.n} task)</span></span>${opt(x, i)}
+                <button type="button" class="loop-btn" onclick="loopQMove(${i},-1)" title="Prima">↑</button><button type="button" class="loop-btn" onclick="loopQMove(${i},1)" title="Dopo">↓</button>
+                <button type="button" class="loop-btn" onclick="loopQSel.splice(${i},1);renderLoopQueue()" title="Togli">✕</button></div>`).join('')
+                : '<div style="color:var(--text2);margin-bottom:6px">Aggiungi progetti e versioni dalla lista qui sotto.</div>')
+            + `<h3 style="margin:12px 0 6px">Disponibili (con task in To do / Claude Do)</h3>`
+            + (avail.length ? avail.map(a => `<div style="display:flex;gap:6px;align-items:center;margin-bottom:3px">
+                <button type="button" class="loop-btn" onclick="loopQAdd('${a.key}',${a.n})">＋</button><span>${loopQName(a.key)} <span style="color:var(--text2)">(${a.n} task)</span></span></div>`).join('')
+                : '<div style="color:var(--text2)">Nessuna versione con task da fare (servono la cartella sul PC e task in To do).</div>');
+        document.getElementById('loopQBody').innerHTML = h;
+        document.getElementById('loopQGo').disabled = !loopQSel.length || !!cur;
+    }
+    function loopQAdd(key, n) { loopQSel.push({ key, n, deploy: 'local', max_five: 95, max_week: 95 }); renderLoopQueue(); }
+    function loopQMove(i, d) {
+        const j = i + d;
+        if (j < 0 || j >= loopQSel.length) return;
+        [loopQSel[i], loopQSel[j]] = [loopQSel[j], loopQSel[i]];
+        renderLoopQueue();
+    }
+    async function loopQueueStart() {
+        if (!loopQSel.length || loopQueueCurrent()) return;
+        const qid = 'q' + Date.now().toString(36);
+        const items = [];
+        for (const [i, x] of loopQSel.entries()) {
+            const [laneId, vid] = x.key.split('|');
+            const lane = boardData.swimlanes.find(l => l.id === laneId), ver = lane && loopVerById(lane, vid);
+            if (!ver) continue;
+            const tasks = loopTasksFor(lane, ver), options = { deploy: x.deploy, max_five: x.max_five, max_week: x.max_week };
+            const c = await api('loop_create', { key: x.key, options, tasks_total: tasks.length, bridge_target: bridgeTarget, queue: qid, queue_pos: i });
+            if (c.success) items.push(loopBody(x.key, lane, ver, tasks, options));
+        }
+        closeLoopQueue();
+        if (!items.length) return;
+        try {
+            const r = await bridgeFetch('/loop/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ queue: qid, items }) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+            toast(`Coda avviata: ${items.length} loop, uno dopo l'altro`, 'success');
+        } catch (e) {
+            for (const it of items) await api('loop_set', { key: it.key, desired: 'stopped' });
+            toast('Coda non avviata: ' + e.message + ' (serve il Bridge acceso e collegato)', 'error');
+        }
+        loopRefresh();
+    }
+    async function loopQueueCmd(want) {
+        const cur = loopQueueCurrent();
+        if (!cur) return;
+        if (want === 'stopped' && !confirm('Fermare tutta la coda? Il task in corso torna in To do.')) return;
+        for (const [k, l] of cur.items) if (!LOOP_FINAL.includes(l.state)) await api('loop_set', { key: k, desired: want });
+        toast(want === 'paused' ? 'Pausa chiesta: la coda si ferma entro 30 secondi' : 'Coda fermata', 'success');
+        await loopRefresh(); renderLoopQueue();
+    }
+    async function loopQueueResume() {
+        const cur = loopQueueCurrent();
+        if (!cur) return;
+        const todo = cur.items.filter(([, l]) => l.state === 'paused' || l.state === 'queued');
+        for (const [k] of todo) await api('loop_set', { key: k, desired: 'running' });
+        if (todo.length) try {
+            const r = await bridgeFetch('/loop/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: todo[0][0], resume: true }) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+        } catch (e) { toast('Ripresa non riuscita: ' + e.message, 'error'); }
+        await loopRefresh(); renderLoopQueue();
+    }
+    async function loopQueueReset() {
+        const cur = loopQueueCurrent();
+        if (!cur) return;
+        if (cur.items.some(([, l]) => LOOP_ACTIVE.includes(l.state) && l.state !== 'queued')) return toast('Ferma prima la coda (⏹), poi azzerala', 'error');
+        if (!confirm('Azzerare la coda? Spariscono stato e link alle sessioni; le card restano dove sono.')) return;
+        for (const [k] of cur.items) await api('loop_reset', { key: k });
+        await loopRefresh(); renderLoopQueue();
     }
 
     async function loopResume(laneId, verId) {

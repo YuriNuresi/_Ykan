@@ -227,7 +227,7 @@ const RELAY_PATHS = new Set(['/sessions', '/session', '/reviews', '/git', '/clau
     '/claude/skill/write', '/claude/skill/override', '/claude/skill/copy', '/claude/plugins', '/claude/plugins/toggle',
     '/rc', '/rc/start', '/rc/stop', '/rc/answer', '/rc/autostart',
     '/claude/context', '/claude/context/project', '/claude/mode', '/claude/mode/apply', '/claude/mode/clear', '/claude/mode/suggest', '/git/changes', '/git/diff', '/git/commit', '/git/test', '/git/ai', '/claude/scheduled', '/claude/scheduled/write', '/lanes/paths', '/docs/status', '/claude/providers', '/claude/providers/delete', '/claude/providers/apply', '/claude/providers/test', '/ollama/models',
-    '/desktop-archive', '/desktop/new', '/desktop/resume', '/loop/start']);
+    '/desktop-archive', '/desktop/new', '/desktop/resume', '/loop/start', '/loop/queue']);
 
 function selfRequest(method, p, body, origin, bridgeId) {
     return new Promise(resolve => {
@@ -2442,6 +2442,27 @@ function loopParseResult(text) {
     try { return JSON.parse(m[1]); } catch (_) { return null; }
 }
 
+function loopBuild(b, key, profile) {
+    const dir = String(b.dir || '');
+    if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return { error: 'cartella del progetto inesistente su questo PC: ' + (dir || '(nessuna)') };
+    if (!dirAllowed(profile, dir)) return { code: 403, error: 'cartella non permessa per questo account' };
+    const tasks = (Array.isArray(b.tasks) ? b.tasks : []).slice(0, 200).map(t => ({
+        id: String(t.id), seq: t.seq, title: String(t.title || '').slice(0, 300), description: String(t.description || '').slice(0, 8000),
+        priority: String(t.priority || 'medium'), label: String(t.label || ''), depends_on: Array.isArray(t.depends_on) ? t.depends_on : [],
+        acceptance: Array.isArray(t.acceptance) ? t.acceptance.map(String) : []
+    }));
+    if (!tasks.length) return { error: 'nessun task da fare in questa versione' };
+    const o = b.options || {};
+    const loop = {
+        key, bridgeId: profile.bridgeId, dir, project: String(b.project || ''), version: String(b.version || ''),
+        branch: 'loop/' + (String(b.project || 'progetto') + '-' + String(b.version || 'v')).toLowerCase().replace(/[^a-z0-9.-]+/g, '-').replace(/^-+|-+$/g, ''),
+        options: { deploy: o.deploy === 'hosting' ? 'hosting' : 'local',
+            max_five: Math.min(100, Math.max(10, Number(o.max_five) || 95)), max_week: Math.min(100, Math.max(10, Number(o.max_week) || 95)) },
+        tasks, state: 'planning', desired: 'running', started_at: new Date().toISOString()
+    };
+    return { loop };
+}
+
 // Il ciclo di un loop: gira finché ci sono task, rispettando desired (running | paused | stopped)
 async function loopRun(key) {
     let loop = loopsRead()[key];
@@ -2569,9 +2590,45 @@ async function loopRun(key) {
 
 // All'avvio: riprende i loop rimasti a metà (un task interrotto dal riavvio si rifà)
 function loopResumeAll() {
+    const queues = new Set();
     for (const l of Object.values(loopsRead())) {
-        if (['running', 'waiting', 'planning', 'reviewing'].includes(l.state)) loopRun(l.key);
+        if (l.queue) { if (['running', 'waiting', 'planning', 'reviewing', 'queued'].includes(l.state)) queues.add(l.queue); }
+        else if (['running', 'waiting', 'planning', 'reviewing'].includes(l.state)) loopRun(l.key);
     }
+    queues.forEach(q => loopQueueRun(q));
+}
+
+// === LOOP AVANZATO: coda di loop base, un progetto/versione dopo l'altro ===
+// Ogni voce è un loop normale con "queue" e "queue_pos". Un loop finito, con task bloccati o in
+// errore lascia il posto al successivo; uno fermato (⏹) esce dalla coda; la pausa ferma la coda.
+const loopQueues = new Set();
+async function loopQueueRun(qid) {
+    if (loopQueues.has(qid)) return;
+    loopQueues.add(qid);
+    try {
+        for (;;) {
+            const items = Object.values(loopsRead()).filter(l => l.queue === qid).sort((a, b) => (a.queue_pos || 0) - (b.queue_pos || 0));
+            const next = items.find(l => !['done', 'error', 'stopped'].includes(l.state));
+            if (!next) break;
+            if (next.state === 'paused' && next.desired !== 'running') break;
+            if (next.state === 'queued') {
+                let want = next.desired || 'running';
+                try { const b = await loopSync(next, {}); if (b) want = b.desired || 'running'; } catch (_) { /* board irraggiungibile: si prova */ }
+                if (want !== 'running') {
+                    next.state = want === 'stopped' ? 'stopped' : 'paused'; next.desired = want;
+                    loopSave(next);
+                    try { await loopSync(next, { state: next.state }); } catch (_) { /* pazienza */ }
+                    if (want === 'stopped') continue;
+                    break;
+                }
+                next.state = 'planning'; next.desired = 'running'; next.started_at = new Date().toISOString();
+                loopSave(next);
+            }
+            await loopRun(next.key);
+            const after = loopsRead()[next.key];
+            if (!after || !['done', 'error', 'stopped'].includes(after.state)) break; // pausa, o già in corso altrove
+        }
+    } finally { loopQueues.delete(qid); }
 }
 
 // === REMOTE CONTROL: un server `claude remote-control` per cartella di progetto ===
@@ -3179,29 +3236,43 @@ function handleRequest(req, res, parsed) {
                 if (!existing) return json(404, { error: 'loop non trovato su questo PC: avvialo di nuovo' });
                 existing.desired = 'running';
                 loopSave(existing);
-                loopRun(key);
+                if (existing.queue) loopQueueRun(existing.queue); else loopRun(key);
                 return json(200, { ok: true, resumed: true });
             }
-            const dir = String(b.dir || '');
-            if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return json(400, { error: 'cartella del progetto inesistente su questo PC: ' + (dir || '(nessuna)') });
-            if (!dirAllowed(profile, dir)) return json(403, { error: 'cartella non permessa per questo account' });
-            const tasks = (Array.isArray(b.tasks) ? b.tasks : []).slice(0, 200).map(t => ({
-                id: String(t.id), seq: t.seq, title: String(t.title || '').slice(0, 300), description: String(t.description || '').slice(0, 8000),
-                priority: String(t.priority || 'medium'), label: String(t.label || ''), depends_on: Array.isArray(t.depends_on) ? t.depends_on : [],
-                acceptance: Array.isArray(t.acceptance) ? t.acceptance.map(String) : []
-            }));
-            if (!tasks.length) return json(400, { error: 'nessun task da fare in questa versione' });
-            const o = b.options || {};
-            const loop = {
-                key, bridgeId: profile.bridgeId, dir, project: String(b.project || ''), version: String(b.version || ''),
-                branch: 'loop/' + (String(b.project || 'progetto') + '-' + String(b.version || 'v')).toLowerCase().replace(/[^a-z0-9.-]+/g, '-').replace(/^-+|-+$/g, ''),
-                options: { deploy: o.deploy === 'hosting' ? 'hosting' : 'local',
-                    max_five: Math.min(100, Math.max(10, Number(o.max_five) || 95)), max_week: Math.min(100, Math.max(10, Number(o.max_week) || 95)) },
-                tasks, state: 'planning', desired: 'running', started_at: new Date().toISOString()
-            };
+            const built = loopBuild(b, key, profile);
+            if (built.error) return json(built.code || 400, { error: built.error });
+            const loop = built.loop;
             loopSave(loop);
             loopRun(key);
             json(200, { ok: true, host: os.hostname(), branch: loop.branch });
+        }).catch(e => json(500, { error: String((e && e.message) || e) }));
+        return;
+    }
+
+    // Loop avanzato: più loop in coda ({queue, items:[come /loop/start]}), girano uno dopo l'altro
+    if (req.method === 'POST' && parsed.pathname === '/loop/queue') {
+        if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
+        if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(415, { error: 'serve application/json' });
+        const profile = req.ykanProfile;
+        if (!profile) return json(403, { error: 'il loop richiede il Bridge collegato al tuo account Ykan' });
+        readBody(req, 8000000).then(raw => {
+            const b = JSON.parse(raw || '{}');
+            const qid = String(b.queue || '');
+            if (!/^[\w-]{1,40}$/.test(qid)) return json(400, { error: 'coda non valida' });
+            const items = (Array.isArray(b.items) ? b.items : []).slice(0, 50);
+            const loops = [];
+            for (const [i, it] of items.entries()) {
+                const key = String(it.key || '');
+                if (!/^[\w-]{1,80}\|[\w-]{1,80}$/.test(key)) return json(400, { error: 'loop non valido' });
+                if (loopRuns.has(key + ':main')) return json(409, { error: 'un loop della coda è già in corso: ' + (it.project || key) });
+                const built = loopBuild(it, key, profile);
+                if (built.error) return json(built.code || 400, { error: (it.project || key) + ': ' + built.error });
+                loops.push(Object.assign(built.loop, { queue: qid, queue_pos: i, state: 'queued' }));
+            }
+            if (!loops.length) return json(400, { error: 'coda vuota' });
+            loops.forEach(loopSave);
+            loopQueueRun(qid);
+            json(200, { ok: true, host: os.hostname(), count: loops.length });
         }).catch(e => json(500, { error: String((e && e.message) || e) }));
         return;
     }
