@@ -2425,7 +2425,9 @@ function loopTaskPrompt(loop, t) {
         `Loop di programmazione automatico sul progetto "${loop.project}", versione "${loop.version}". Nessuno ti risponde: lavora da solo.`,
         `Task #${t.seq}: ${t.title}`, '', t.description || '(nessuna descrizione)',
         t.acceptance && t.acceptance.length ? '\nCriteri di accettazione:\n- ' + t.acceptance.join('\n- ') : '',
+        (loop.gate_errors || {})[t.id] ? '\nIl tentativo precedente è stato bocciato dal controllo di sintassi automatico: sistema questi errori.\n- ' + loop.gate_errors[t.id].join('\n- ') : '',
         '', 'Regole:',
+        '- Dopo di te il programma controlla la sintassi dei file che hai toccato (php -l, node --check, py_compile, JSON): se fallisce il task non conta come fatto.',
         '- Leggi prima i documenti del progetto (CLAUDE.md, STRUTTURA.md) e segui lo stile del codice che c\'è.',
         `- Lavora sul branch git "${loop.branch}": se non esiste crealo dal branch attuale; se la cartella non è un repository git, lavora senza git.`,
         '- Fai lint/controlli di sintassi sui file toccati. A fine task un commit con un messaggio che cita il task.',
@@ -2434,6 +2436,57 @@ function loopTaskPrompt(loop, t) {
         '- Se ti serve una decisione di Yuri o il task è impossibile, fermati senza inventare.',
         '', 'Ultima riga della risposta, da sola: LOOP_RESULT {"ok": true|false, "summary": "cosa hai fatto in 1-2 frasi", "blocked": "motivo se ok=false"}'
     ].join('\n');
+}
+
+// Controllo qualità di un task: i file cambiati dall'inizio del task (commit + modifiche non committate)
+// passano dal controllo di sintassi adatto. Senza git non si sa cosa è cambiato: si lascia passare.
+function loopGit(dir, args) {
+    const r = require('child_process').spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    return r.status === 0 ? String(r.stdout || '').trim() : null;
+}
+let loopPhpBin;
+function loopPhp() {
+    if (loopPhpBin !== undefined) return loopPhpBin;
+    loopPhpBin = null;
+    const herd = path.join(os.homedir(), '.config', 'herd', 'bin');
+    try {
+        const v = fs.readdirSync(herd).filter(d => /^php\d+$/.test(d)).sort().reverse();
+        for (const d of v) { const p = path.join(herd, d, 'php.exe'); if (fs.existsSync(p)) { loopPhpBin = p; break; } }
+    } catch (_) { /* niente Herd */ }
+    if (!loopPhpBin && require('child_process').spawnSync('php', ['-v'], { windowsHide: true }).status === 0) loopPhpBin = 'php';
+    return loopPhpBin;
+}
+function loopQualityGate(dir, head0) {
+    const out = { ok: true, checked: [], errors: [], skipped: [] };
+    if (!head0) return out;
+    const names = new Set();
+    const add = s => String(s || '').split('\n').map(x => x.trim()).filter(Boolean).forEach(x => names.add(x));
+    add(loopGit(dir, ['diff', '--name-only', head0, 'HEAD']));
+    add(loopGit(dir, ['diff', '--name-only', 'HEAD']));
+    add(loopGit(dir, ['ls-files', '--others', '--exclude-standard']));
+    const run = (bin, args) => {
+        const r = require('child_process').spawnSync(bin, args, { cwd: dir, encoding: 'utf8', windowsHide: true, timeout: 60000 });
+        if (r.error) return false; // strumento non installato su questo PC: file non controllabile
+        return r.status === 0 ? null : (String(r.stderr || '') + String(r.stdout || '')).trim().split('\n').slice(0, 3).join(' ') || ('uscita ' + r.status);
+    };
+    for (const f of names) {
+        const full = path.join(dir, f);
+        if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue; // cancellato
+        const ext = path.extname(f).toLowerCase();
+        let err;
+        if (ext === '.php') {
+            const php = loopPhp();
+            if (!php) { out.skipped.push(f); continue; }
+            err = run(php, ['-l', full]);
+        } else if (['.js', '.cjs', '.mjs'].includes(ext)) err = run(process.platform === 'win32' ? 'node.exe' : 'node', ['--check', full]);
+        else if (ext === '.py') err = run('python', ['-m', 'py_compile', full]);
+        else if (ext === '.json') { try { JSON.parse(fs.readFileSync(full, 'utf8').replace(/^﻿/, '')); } catch (e) { err = e.message; } }
+        else continue;
+        if (err === false) { out.skipped.push(f); continue; }
+        out.checked.push(f);
+        if (err) { out.ok = false; out.errors.push(f + ': ' + err); }
+    }
+    return out;
 }
 
 function loopParseResult(text) {
@@ -2538,6 +2591,7 @@ async function loopRun(key) {
             }, LOOP_TICK_MS);
             const args = ['--session-id', sid, '--name', `#${t.seq} ${t.title}`.slice(0, 80), '--permission-mode', 'bypassPermissions'];
             if (loop.options.deploy !== 'hosting') args.push('--disallowedTools', 'mcp__ovh-yuri');
+            const head0 = loopGit(loop.dir, ['rev-parse', 'HEAD']);
             const r = await loopClaude(loop.dir, loopTaskPrompt(loop, t), args, key);
             clearInterval(watcher);
             if (r.usage) {
@@ -2550,10 +2604,19 @@ async function loopRun(key) {
                 return halt(loop.desired);
             }
             const res = loopParseResult(r.result);
-            loop.results = Object.assign({}, loop.results, { [next]: res ? String(res.summary || res.blocked || '') : String(r.result).slice(-300) });
+            // Controllo qualità fatto dal Bridge, non da Claude: sintassi dei file toccati dal task
+            const gate = res && res.ok ? loopQualityGate(loop.dir, head0) : null;
+            if (gate && !gate.ok) {
+                res.ok = false;
+                res.blocked = 'controllo qualità non passato: ' + gate.errors.join(' | ').slice(0, 600);
+            }
+            loop.gate_errors = Object.assign({}, loop.gate_errors, { [next]: gate && !gate.ok ? gate.errors : undefined });
+            loop.results = Object.assign({}, loop.results, { [next]: (res ? String(res.summary || res.blocked || '') : String(r.result).slice(-300))
+                + (gate ? (gate.ok ? ` [controlli ok: ${gate.checked.length} file]` : ' [controlli FALLITI]') : '') });
             if (res && res.ok) {
                 loop.done = (loop.done || []).concat(next);
-                await update({ current: null, done: loop.done, results: loop.results }, [{ card_id: next, to: 'review', note: 'Loop: ' + (res.summary || 'fatto') }]);
+                await update({ current: null, done: loop.done, results: loop.results }, [{ card_id: next, to: 'review',
+                    note: 'Loop: ' + (res.summary || 'fatto') + (gate.checked.length ? ` · controlli ok (${gate.checked.join(', ').slice(0, 300)})` : ' · nessun file da controllare') }]);
             } else {
                 loop.attempts = Object.assign({}, loop.attempts, { [next]: ((loop.attempts || {})[next] || 0) + 1 });
                 if (loop.attempts[next] >= 2) {
