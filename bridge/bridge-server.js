@@ -2318,18 +2318,23 @@ function loopsWrite(all) { fs.writeFileSync(LOOPS_FILE, JSON.stringify(all, null
 function loopSave(loop) { const all = loopsRead(); all[loop.key] = loop; loopsWrite(all); }
 
 // Consumo medio per task (punti percentuali), dagli ultimi task fatti; prudente finché non ci sono dati
-function loopEstimate() {
+// Con lo sforzo del task (low|medium|high) si usano i campioni con quello sforzo, se ce ne sono abbastanza
+function loopEstimate(effort) {
     let s = [];
     try { s = JSON.parse(fs.readFileSync(LOOP_STATS_FILE, 'utf8')).samples || []; } catch (_) { /* nessun dato */ }
+    if (effort) {
+        const same = s.filter(x => (x.effort || 'medium') === effort);
+        if (same.length >= 2) s = same;
+    }
     s = s.slice(-12);
     if (s.length < 2) return { five: 10, week: 3, samples: s.length };
     const avg = k => s.reduce((a, x) => a + (x[k] || 0), 0) / s.length;
     return { five: Math.max(2, Math.ceil(avg('five') * 1.2)), week: Math.max(1, Math.ceil(avg('week') * 1.2)), samples: s.length };
 }
-function loopRecordSample(five, week) {
+function loopRecordSample(five, week, effort) {
     let j = { samples: [] };
     try { j = JSON.parse(fs.readFileSync(LOOP_STATS_FILE, 'utf8')); } catch (_) { /* primo */ }
-    j.samples = (j.samples || []).concat({ five, week, at: new Date().toISOString() }).slice(-50);
+    j.samples = (j.samples || []).concat({ five, week, effort: effort || null, at: new Date().toISOString() }).slice(-50);
     fs.writeFileSync(LOOP_STATS_FILE, JSON.stringify(j, null, 2));
 }
 
@@ -2398,6 +2403,7 @@ async function loopUsageNow(dir) {
     return r.usage || {};
 }
 
+const LOOP_EFFORTS = ['low', 'medium', 'high'];
 function loopPlanPrompt(loop) {
     const tasks = loop.tasks.map(t => [
         `### ${t.id} — #${t.seq} ${t.title}`,
@@ -2411,8 +2417,10 @@ function loopPlanPrompt(loop) {
         '- prima i task con label Bug o Urgent, poi per priorità (high, medium, low);',
         '- un task che dipende da un altro va dopo quello;',
         '- task che toccano gli stessi file uno dopo l\'altro, così non si pestano i piedi.',
+        'Per ogni task scegli anche lo sforzo di ragionamento della sua sessione, in base a difficoltà e rischio:',
+        '- low: modifiche banali e circoscritte (testi, stili, un campo in più); medium: il caso normale; high: logica delicata, più file, rischio di rompere dati o flussi.',
         'Escludi solo i task impossibili da fare senza una risposta di Yuri, spiegando perché.',
-        'Rispondi SOLO con JSON: {"order": ["<id card>", ...], "skip": [{"id": "<id card>", "reason": "..."}], "notes": "rischi e conflitti in 2-3 frasi"}',
+        'Rispondi SOLO con JSON: {"order": ["<id card>", ...], "effort": {"<id card>": "low|medium|high", ...}, "skip": [{"id": "<id card>", "reason": "..."}], "notes": "rischi e conflitti in 2-3 frasi"}',
         '', '=== TASK ===', tasks
     ].join('\n');
 }
@@ -2549,7 +2557,10 @@ async function loopRun(key) {
             const order = plan && Array.isArray(plan.order) ? plan.order.filter(id => ids.has(id)) : [];
             for (const t of loop.tasks) if (!order.includes(t.id) && !skip.some(s => s.id === t.id)) order.push(t.id);
             loop.order = order.filter(id => !skip.some(s => s.id === id));
-            await update({ order: loop.order, skipped: skip, main_session: loop.main_session, plan_notes: plan ? String(plan.notes || '') : 'piano non leggibile: ordine della board' },
+            loop.effort = {};
+            const pe = plan && plan.effort && typeof plan.effort === 'object' ? plan.effort : {};
+            for (const id of loop.order) loop.effort[id] = LOOP_EFFORTS.includes(pe[id]) ? pe[id] : 'medium';
+            await update({ order: loop.order, effort: loop.effort, skipped: skip, main_session: loop.main_session, plan_notes: plan ? String(plan.notes || '') : 'piano non leggibile: ordine della board' },
                 skip.map(s => ({ card_id: s.id, to: 'blocked', note: 'Loop: ' + String(s.reason || '') })));
         }
 
@@ -2564,7 +2575,8 @@ async function loopRun(key) {
             const fresh = loop.usage && loop.usage.at && Date.now() - loop.usage.at < 60000;
             const u = fresh ? loop.usage : Object.assign({ at: Date.now() }, await loopUsageNow(loop.dir));
             loop.usage = u;
-            const est = loopEstimate();
+            const effort = (loop.effort || {})[next] || 'medium';
+            const est = loopEstimate(effort);
             const thr5 = loop.options.max_five || 95, thrW = loop.options.max_week || 95;
             const over5 = u.five != null && u.five + est.five > thr5, overW = u.week != null && u.week + est.week > thrW;
             if (over5 || overW || u.rejected) {
@@ -2583,20 +2595,20 @@ async function loopRun(key) {
             const t = loop.tasks.find(x => x.id === next);
             const sid = crypto.randomUUID();
             loop.sessions = Object.assign({}, loop.sessions, { [next]: sid });
-            await update({ state: 'running', current: next, sessions: loop.sessions, note: `Task #${t.seq}: ${t.title}` },
+            await update({ state: 'running', current: next, sessions: loop.sessions, note: `Task #${t.seq}: ${t.title} · sforzo ${effort}` },
                 [{ card_id: next, to: 'claude_do', session_id: sid }]);
             // Pausa/stop durante il task: ogni 30 s si chiede alla board; se non vuole più "running" il task si interrompe
             const watcher = setInterval(async () => {
                 if (await update({}) !== 'running' && loopRuns.get(key) && loopRuns.get(key).child) loopRuns.get(key).child.kill();
             }, LOOP_TICK_MS);
-            const args = ['--session-id', sid, '--name', `#${t.seq} ${t.title}`.slice(0, 80), '--permission-mode', 'bypassPermissions'];
+            const args = ['--session-id', sid, '--name', `#${t.seq} ${t.title}`.slice(0, 80), '--permission-mode', 'bypassPermissions', '--effort', effort];
             if (loop.options.deploy !== 'hosting') args.push('--disallowedTools', 'mcp__ovh-yuri');
             const head0 = loopGit(loop.dir, ['rev-parse', 'HEAD']);
             const r = await loopClaude(loop.dir, loopTaskPrompt(loop, t), args, key);
             clearInterval(watcher);
             if (r.usage) {
                 const now = Object.assign({ at: Date.now() }, r.usage);
-                if (u.five != null && now.five != null && now.five >= u.five) loopRecordSample(now.five - u.five, (now.week || 0) - (u.week || 0));
+                if (u.five != null && now.five != null && now.five >= u.five) loopRecordSample(now.five - u.five, (now.week || 0) - (u.week || 0), effort);
                 loop.usage = now;
             }
             if (r.killed && loop.desired && loop.desired !== 'running') { // interrotto da pausa/stop: il task torna in To do
@@ -2616,7 +2628,7 @@ async function loopRun(key) {
             if (res && res.ok) {
                 loop.done = (loop.done || []).concat(next);
                 await update({ current: null, done: loop.done, results: loop.results }, [{ card_id: next, to: 'review',
-                    note: 'Loop: ' + (res.summary || 'fatto') + (gate.checked.length ? ` · controlli ok (${gate.checked.join(', ').slice(0, 300)})` : ' · nessun file da controllare') }]);
+                    note: 'Loop (sforzo ' + effort + '): ' + (res.summary || 'fatto') + (gate.checked.length ? ` · controlli ok (${gate.checked.join(', ').slice(0, 300)})` : ' · nessun file da controllare') }]);
             } else {
                 loop.attempts = Object.assign({}, loop.attempts, { [next]: ((loop.attempts || {})[next] || 0) + 1 });
                 if (loop.attempts[next] >= 2) {
