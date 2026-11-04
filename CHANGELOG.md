@@ -1,6 +1,6 @@
 # Changelog
 
-> Ultimo aggiornamento: 2026-11-02
+> Ultimo aggiornamento: 2026-11-04
 
 Tutte le modifiche rilevanti di Ykan (board `_Ykan.php`, server MCP `mcp.php`, Bridge locale `bridge/`, mod `claude-mod/`, estensione).
 Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/). Le versioni del Bridge sono indicate a parte.
@@ -10,6 +10,28 @@ Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/). Le versioni de
 ### Cambiato
 - ▶ su una card e «↻ Aggiorna» su un documento non partono più subito: chiedono conferma («Sì» / «No») in un riquadro sopra la chat.
 - ▶ della mod: se Claude Desktop non avvia da sé la sessione annidata (lo fa solo dopo un messaggio di Yuri, non dopo un clic nel pannello), la propone come scheda «New task» annidata da avviare con un clic; il Bridge resta la riserva se nemmeno la proposta riesce.
+
+## [2026-11-04]
+
+### Aggiunto
+- Loop di programmazione per versione (Bridge 0.9.6): `/loop/start` avvia o riprende un loop su una versione. Una sessione principale ordina i task, poi ognuno gira in una sessione sua (bypassPermissions, cartella del progetto, branch `loop/<progetto>-<versione>`), con controllo generale e riepilogo alla fine.
+- Il loop legge l'uso del piano dal `rate_limit_event` di Claude: se il task stimato supera la soglia (95% di default, finestra di 5 ore e settimanale) aspetta il reset e riparte; la stima è la media dei task già fatti.
+- Durante il loop Windows non va in stand-by; lo stato sta in `~/.ykan-loops.json` e riprende dopo un riavvio.
+- Board: comandi ▶ ⏸ ⏹ ↺ del loop, icona che gira, 🗂 Sessione e 📜 «Segui» nel terminale in basso; `?bridge=loop_sync` e azioni `loops_get` / `loop_create` / `loop_set` / `loop_reset`. Chiave «attuale» per i progetti senza versioni.
+- Loop avanzato (Bridge 0.9.7): pannello 🔁 Loop accanto a «Nuova card» con una coda di versioni su più progetti, opzioni per riga e pausa/riprendi/stop/azzera; il Bridge le esegue una dopo l'altra (`/loop/queue`) e riprende la coda dopo un riavvio.
+- Controllo qualità prima di «Verifica» (Bridge 0.9.8): i file cambiati da un task passano da `php -l`, `node --check`, `py_compile` e parse JSON. Se falliscono si riprova con gli errori nel prompt; al secondo fallimento il task si blocca.
+
+### Cambiato
+- Filtri del kanban (priorità, label, scadenza, epic, ricerca) applicati ai dati invece che al DOM: restano attivi dopo ogni ridisegno, valgono per tutti i progetti e versioni e i conteggi di colonne e versioni li seguono anche a progetti chiusi.
+
+## [2026-11-03]
+
+### Aggiunto
+- Skanno nell'header del progetto: 🔍 apre il sito con `#skanno-auto` (estensione Skanno 1.4.0) che scansiona e apre il report; badge col voto dell'ultimo report (`sk_scans`), per dominio o per `/projects/<nome>`; clic sul badge crea task (label Claude, marcatore `[skanno:<id>]`) dai test critici e alti falliti.
+- Mod `ykan-board`: sezione Git con righe +/- e diff per file.
+
+### Cambiato
+- Mod `ykan-board`: la sezione «Card» si chiama «Task»; il pannello si carica a sezioni.
 
 ## [2026-11-02]
 
@@ -23,6 +45,7 @@ Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/). Le versioni de
 ### Cambiato
 - Pannello della mod a sezioni chiudibili, pallini SVG per priorità e stato, dati allineati a destra.
 - La sezione Card mostra quante card sono aperte nella versione attuale e quante in tutto.
+- I progetti senza versioni mostrano le card nella versione «Attuale»; lo stato dei documenti si controlla file per file.
 
 ### Corretto
 - ▶ della mod: se Claude Desktop non avvia davvero la sessione annidata (risponde senza errore ma senza id di sessione), si ripiega sul Bridge con un avviso che riporta il motivo, scritto anche nel log.

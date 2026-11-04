@@ -14205,6 +14205,20 @@ ${epicRows}</div>`);
         <div class="changelog-content">
 
             <div class="changelog-version">
+                <h3>v2.3.0 - November 2026</h3>
+                <ul>
+                    <li>🔁 <strong>Programming loop</strong> - ▶ on a project version: a main session orders the tasks, then each one runs in its own Claude Code session on a <code>loop/</code> branch, with a final review and summary; ⏸ ⏹ ↺, 🗂 Sessione and 📜 Segui to watch it work in the terminal</li>
+                    <li>🧮 <strong>Usage-aware</strong> - before each task the loop reads the plan usage (5-hour and weekly windows): above the threshold (95% by default) it waits for the reset and resumes on its own; the PC doesn't go to sleep while it works</li>
+                    <li>🗂️ <strong>Advanced loop</strong> - 🔁 Loop next to «Nuova card»: a queue of versions across several projects, each with its own options («Solo in locale» / «Carica su hosting», thresholds), run one after another</li>
+                    <li>✅ <strong>Quality check</strong> - a task goes to Verifica only if the files it changed pass <code>php -l</code>, <code>node --check</code>, <code>py_compile</code> and JSON checks; otherwise it retries with the errors, then blocks</li>
+                    <li>🔍 <strong>Skanno in the project header</strong> - one click scans the site with the Skanno extension, the badge shows the grade, and failed critical tests become tasks</li>
+                    <li>🎚️ <strong>Kanban filters</strong> - they apply to every project and version and the column / version counts follow them, closed projects included</li>
+                    <li>🧩 <strong>ykan-board mod</strong> - Ykan panel inside Claude Code: project mode, tasks per version, documents, Git section with +/- lines</li>
+                    <li>🌉 <strong>Bridge 0.9.8</strong></li>
+                </ul>
+            </div>
+
+            <div class="changelog-version">
                 <h3>v2.2.0 - October 2026</h3>
                 <ul>
                     <li>🏠 <strong>Home</strong> - new start page: urgent / in progress / done today / Claude Do, today's two 5-hour token windows from your first use, the week's usage against a Mon-Fri plan (90%, weekend 10%), and a 3x3 grid of widgets that load on their own</li>
