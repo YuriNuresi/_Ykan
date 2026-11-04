@@ -227,7 +227,7 @@ const RELAY_PATHS = new Set(['/sessions', '/session', '/reviews', '/git', '/clau
     '/claude/skill/write', '/claude/skill/override', '/claude/skill/copy', '/claude/plugins', '/claude/plugins/toggle',
     '/rc', '/rc/start', '/rc/stop', '/rc/answer', '/rc/autostart',
     '/claude/context', '/claude/context/project', '/claude/mode', '/claude/mode/apply', '/claude/mode/clear', '/claude/mode/suggest', '/git/changes', '/git/diff', '/git/commit', '/git/test', '/git/ai', '/claude/scheduled', '/claude/scheduled/write', '/lanes/paths', '/docs/status', '/claude/providers', '/claude/providers/delete', '/claude/providers/apply', '/claude/providers/test', '/ollama/models',
-    '/desktop-archive', '/desktop/new', '/desktop/resume']);
+    '/desktop-archive', '/desktop/new', '/desktop/resume', '/loop/start']);
 
 function selfRequest(method, p, body, origin, bridgeId) {
     return new Promise(resolve => {
@@ -2297,6 +2297,283 @@ function openInDesktop(sessionId, dir) {
     });
 }
 
+// === LOOP DI PROGRAMMAZIONE (loop base: una versione di un progetto) ===
+// La board avvia il loop con /loop/start (task della versione + opzioni). Il Bridge:
+//   1. sessione principale (claude -p, sola lettura) → ordine dei task;
+//   2. un task alla volta, ognuno in una sessione sua (bypassPermissions, cartella del progetto);
+//   3. prima di ogni task controlla l'uso del piano (5 ore e settimana, dal rate_limit_event di
+//      claude): se il task stimato supera la soglia aspetta il reset e poi riparte da solo;
+//   4. a fine lavoro riprende la sessione principale per il controllo generale e il riepilogo.
+// Stato e comandi passano per la board (?bridge=loop_sync): play/pausa/stop si decidono lì
+// (campo desired) e il Bridge li legge tra un passo e l'altro. Lo stato locale sta in
+// ~/.ykan-loops.json, così un riavvio del Bridge riprende i loop da dove erano.
+const LOOPS_FILE = path.join(os.homedir(), '.ykan-loops.json');
+const LOOP_STATS_FILE = path.join(os.homedir(), '.ykan-loop-stats.json');
+const LOOP_TASK_TIMEOUT_MS = 90 * 60 * 1000;
+const LOOP_TICK_MS = 30000;
+const loopRuns = new Map(); // key -> { child } del task in corso; key + ':main' = ciclo attivo
+
+function loopsRead() { try { return JSON.parse(fs.readFileSync(LOOPS_FILE, 'utf8')) || {}; } catch (_) { return {}; } }
+function loopsWrite(all) { fs.writeFileSync(LOOPS_FILE, JSON.stringify(all, null, 2)); }
+function loopSave(loop) { const all = loopsRead(); all[loop.key] = loop; loopsWrite(all); }
+
+// Consumo medio per task (punti percentuali), dagli ultimi task fatti; prudente finché non ci sono dati
+function loopEstimate() {
+    let s = [];
+    try { s = JSON.parse(fs.readFileSync(LOOP_STATS_FILE, 'utf8')).samples || []; } catch (_) { /* nessun dato */ }
+    s = s.slice(-12);
+    if (s.length < 2) return { five: 10, week: 3, samples: s.length };
+    const avg = k => s.reduce((a, x) => a + (x[k] || 0), 0) / s.length;
+    return { five: Math.max(2, Math.ceil(avg('five') * 1.2)), week: Math.max(1, Math.ceil(avg('week') * 1.2)), samples: s.length };
+}
+function loopRecordSample(five, week) {
+    let j = { samples: [] };
+    try { j = JSON.parse(fs.readFileSync(LOOP_STATS_FILE, 'utf8')); } catch (_) { /* primo */ }
+    j.samples = (j.samples || []).concat({ five, week, at: new Date().toISOString() }).slice(-50);
+    fs.writeFileSync(LOOP_STATS_FILE, JSON.stringify(j, null, 2));
+}
+
+// Windows non va in sospensione finché c'è un loop attivo (lo schermo può spegnersi / screensaver)
+let keepAwakeChild = null;
+function loopKeepAwake(on) {
+    if (process.platform !== 'win32') return;
+    if (on && !keepAwakeChild) {
+        const ps = "Add-Type -Name P -Namespace W -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);';"
+            + ' while ($true) { [W.P]::SetThreadExecutionState(0x80000001) | Out-Null; Start-Sleep -Seconds 50 }';
+        keepAwakeChild = spawnProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { windowsHide: true, stdio: 'ignore' });
+        keepAwakeChild.on('exit', () => { keepAwakeChild = null; });
+    } else if (!on && keepAwakeChild) {
+        keepAwakeChild.kill();
+        keepAwakeChild = null;
+    }
+}
+function loopAwakeRefresh() {
+    loopKeepAwake(Object.values(loopsRead()).some(l => ['running', 'waiting', 'planning', 'reviewing'].includes(l.state)));
+}
+
+// Una chiamata a claude con stream-json: risultato finale + ultimo uso del piano letto dal flusso
+function loopClaude(dir, prompt, args, key) {
+    return new Promise(resolve => {
+        const child = spawnProcess(resolveClaudeBin(), ['-p', '--output-format', 'stream-json', '--verbose'].concat(args), { cwd: dir, windowsHide: true });
+        if (key) loopRuns.set(key, { child });
+        let buf = '', result = '', isError = false, usage = null, err = '';
+        const timer = setTimeout(() => child.kill(), LOOP_TASK_TIMEOUT_MS);
+        child.stdout.on('data', d => {
+            buf += d;
+            let i;
+            while ((i = buf.indexOf('\n')) >= 0) {
+                const line = buf.slice(0, i); buf = buf.slice(i + 1);
+                let ev; try { ev = JSON.parse(line); } catch (_) { continue; }
+                if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {
+                    const w = ev.rate_limit_info.unifiedWindows || {};
+                    const pct = x => x && typeof x.utilization === 'number' ? Math.round(x.utilization * 1000) / 10 : null;
+                    usage = { five: pct(w.five_hour), week: pct(w.seven_day),
+                        five_reset: w.five_hour ? w.five_hour.resetsAt : null, week_reset: w.seven_day ? w.seven_day.resetsAt : null,
+                        rejected: ev.rate_limit_info.status === 'rejected' };
+                }
+                if (ev.type === 'result') { result = String(ev.result || ''); isError = !!ev.is_error; }
+            }
+        });
+        child.stderr.on('data', d => { err = (err + d).slice(-2000); });
+        child.on('error', e => { clearTimeout(timer); if (key) loopRuns.delete(key); resolve({ ok: false, result: e.message, usage }); });
+        child.on('close', code => {
+            clearTimeout(timer);
+            if (key) loopRuns.delete(key);
+            resolve({ ok: code === 0 && !isError, killed: code === null, result: result || err.trim(), usage });
+        });
+        child.stdin.end(prompt);
+    });
+}
+
+// Board: aggiorna lo stato del loop, sposta card, e restituisce cosa vuole la board (desired)
+async function loopSync(loop, patch, moves) {
+    const p = readProfiles().find(x => x.bridgeId === loop.bridgeId);
+    if (!p) throw new Error('profilo del Bridge non più collegato');
+    const j = await boardCall(p.server, 'loop_sync', { key: loop.key, patch: patch || {}, moves: moves || [] }, p.token);
+    return j.loop || null;
+}
+
+async function loopUsageNow(dir) {
+    const r = await loopClaude(dir, 'Rispondi solo: ok', ['--model', 'haiku', '--tools', '', '--strict-mcp-config', '--no-session-persistence']);
+    return r.usage || {};
+}
+
+function loopPlanPrompt(loop) {
+    const tasks = loop.tasks.map(t => [
+        `### ${t.id} — #${t.seq} ${t.title}`,
+        `priorità: ${t.priority || 'medium'}${t.label ? ' · label: ' + t.label : ''}${t.depends_on && t.depends_on.length ? ' · dipende da: #' + t.depends_on.join(', #') : ''}`,
+        t.description || '(nessuna descrizione)'
+    ].join('\n')).join('\n\n');
+    return [
+        `Sei la sessione principale di un loop di programmazione automatico sul progetto "${loop.project}", versione "${loop.version}".`,
+        'Le sessioni dei singoli task le avvia un programma esterno, una alla volta: tu NON modifichi nulla, leggi soltanto.',
+        'Guarda il codice quanto serve e decidi l\'ordine in cui fare i task:',
+        '- prima i task con label Bug o Urgent, poi per priorità (high, medium, low);',
+        '- un task che dipende da un altro va dopo quello;',
+        '- task che toccano gli stessi file uno dopo l\'altro, così non si pestano i piedi.',
+        'Escludi solo i task impossibili da fare senza una risposta di Yuri, spiegando perché.',
+        'Rispondi SOLO con JSON: {"order": ["<id card>", ...], "skip": [{"id": "<id card>", "reason": "..."}], "notes": "rischi e conflitti in 2-3 frasi"}',
+        '', '=== TASK ===', tasks
+    ].join('\n');
+}
+
+function loopTaskPrompt(loop, t) {
+    const hosting = loop.options.deploy === 'hosting'
+        ? 'Alla fine carica le modifiche sull\'hosting seguendo le istruzioni di deploy del progetto (CLAUDE.md, DOCUMENTAZIONE.md) e verifica che il file caricato sia identico a quello locale.'
+        : 'NON caricare nulla sull\'hosting e non scrivere su server remoti: il lavoro resta solo in locale.';
+    return [
+        `Loop di programmazione automatico sul progetto "${loop.project}", versione "${loop.version}". Nessuno ti risponde: lavora da solo.`,
+        `Task #${t.seq}: ${t.title}`, '', t.description || '(nessuna descrizione)',
+        t.acceptance && t.acceptance.length ? '\nCriteri di accettazione:\n- ' + t.acceptance.join('\n- ') : '',
+        '', 'Regole:',
+        '- Leggi prima i documenti del progetto (CLAUDE.md, STRUTTURA.md) e segui lo stile del codice che c\'è.',
+        `- Lavora sul branch git "${loop.branch}": se non esiste crealo dal branch attuale; se la cartella non è un repository git, lavora senza git.`,
+        '- Fai lint/controlli di sintassi sui file toccati. A fine task un commit con un messaggio che cita il task.',
+        '- ' + hosting,
+        '- Non toccare altri task e non cambiare la board Ykan: lo stato dei task lo gestisce il loop.',
+        '- Se ti serve una decisione di Yuri o il task è impossibile, fermati senza inventare.',
+        '', 'Ultima riga della risposta, da sola: LOOP_RESULT {"ok": true|false, "summary": "cosa hai fatto in 1-2 frasi", "blocked": "motivo se ok=false"}'
+    ].join('\n');
+}
+
+function loopParseResult(text) {
+    const m = String(text || '').match(/LOOP_RESULT\s*(\{[\s\S]*\})\s*$/);
+    if (!m) return null;
+    try { return JSON.parse(m[1]); } catch (_) { return null; }
+}
+
+// Il ciclo di un loop: gira finché ci sono task, rispettando desired (running | paused | stopped)
+async function loopRun(key) {
+    let loop = loopsRead()[key];
+    if (!loop || loopRuns.has(key + ':main')) return;
+    loopRuns.set(key + ':main', {});
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const update = async (patch, moves) => {
+        Object.assign(loop, patch);
+        loopSave(loop);
+        loopAwakeRefresh();
+        try {
+            const b = await loopSync(loop, Object.assign({}, patch, { usage: loop.usage || null, done: loop.done || [], failed: loop.failed || [] }), moves);
+            if (b) loop.desired = b.desired || 'running';
+        } catch (e) { console.error('Loop ' + key + ': board non raggiunta: ' + e.message); }
+        return loop.desired || 'running';
+    };
+    const halt = async want => update({ state: want === 'stopped' ? 'stopped' : 'paused', current: null, note: '' });
+    try {
+        // 1. Piano (una volta sola: se il Bridge riparte, il piano c'è già)
+        if (!loop.order) {
+            const want = await update({ state: 'planning', note: 'Sessione principale: ordine dei task' });
+            if (want !== 'running') return halt(want);
+            loop.main_session = loop.main_session || crypto.randomUUID();
+            const r = await loopClaude(loop.dir, loopPlanPrompt(loop), ['--session-id', loop.main_session, '--name', `Loop ${loop.project} ${loop.version}`.slice(0, 80),
+                '--permission-mode', 'plan', '--allowedTools', 'Read,Grep,Glob'], key);
+            if (r.usage) loop.usage = Object.assign({ at: Date.now() }, r.usage);
+            let plan = null;
+            try { plan = extractJson(r.result); } catch (_) { /* ordine della board */ }
+            const ids = new Set(loop.tasks.map(t => t.id));
+            const skip = plan && Array.isArray(plan.skip) ? plan.skip.filter(s => s && ids.has(s.id)) : [];
+            const order = plan && Array.isArray(plan.order) ? plan.order.filter(id => ids.has(id)) : [];
+            for (const t of loop.tasks) if (!order.includes(t.id) && !skip.some(s => s.id === t.id)) order.push(t.id);
+            loop.order = order.filter(id => !skip.some(s => s.id === id));
+            await update({ order: loop.order, skipped: skip, main_session: loop.main_session, plan_notes: plan ? String(plan.notes || '') : 'piano non leggibile: ordine della board' },
+                skip.map(s => ({ card_id: s.id, to: 'blocked', note: 'Loop: ' + String(s.reason || '') })));
+        }
+
+        // 2. Task, uno alla volta
+        for (;;) {
+            const next = loop.order.find(id => !(loop.done || []).includes(id) && !(loop.failed || []).includes(id));
+            if (!next) break;
+            const want = await update({ state: 'running', note: '' });
+            if (want !== 'running') return halt(want);
+
+            // Consumi: uso attuale + stima del task contro la soglia
+            const fresh = loop.usage && loop.usage.at && Date.now() - loop.usage.at < 60000;
+            const u = fresh ? loop.usage : Object.assign({ at: Date.now() }, await loopUsageNow(loop.dir));
+            loop.usage = u;
+            const est = loopEstimate();
+            const thr5 = loop.options.max_five || 95, thrW = loop.options.max_week || 95;
+            const over5 = u.five != null && u.five + est.five > thr5, overW = u.week != null && u.week + est.week > thrW;
+            if (over5 || overW || u.rejected) {
+                const until = (overW ? u.week_reset : u.five_reset) || Math.floor(Date.now() / 1000) + 1800;
+                await update({ state: 'waiting', waiting_until: until,
+                    note: `Uso ${u.five}% (5h) · ${u.week}% (settimana), stima task +${est.five}%: aspetto il reset ${overW ? 'settimanale' : 'delle 5 ore'}` });
+                while (Date.now() / 1000 < until + 60) {
+                    await sleep(LOOP_TICK_MS);
+                    const w = await update({});
+                    if (w !== 'running') return halt(w);
+                }
+                loop.usage = null;
+                continue;
+            }
+
+            const t = loop.tasks.find(x => x.id === next);
+            const sid = crypto.randomUUID();
+            loop.sessions = Object.assign({}, loop.sessions, { [next]: sid });
+            await update({ state: 'running', current: next, sessions: loop.sessions, note: `Task #${t.seq}: ${t.title}` },
+                [{ card_id: next, to: 'claude_do', session_id: sid }]);
+            // Pausa/stop durante il task: ogni 30 s si chiede alla board; se non vuole più "running" il task si interrompe
+            const watcher = setInterval(async () => {
+                if (await update({}) !== 'running' && loopRuns.get(key) && loopRuns.get(key).child) loopRuns.get(key).child.kill();
+            }, LOOP_TICK_MS);
+            const args = ['--session-id', sid, '--name', `#${t.seq} ${t.title}`.slice(0, 80), '--permission-mode', 'bypassPermissions'];
+            if (loop.options.deploy !== 'hosting') args.push('--disallowedTools', 'mcp__ovh-yuri');
+            const r = await loopClaude(loop.dir, loopTaskPrompt(loop, t), args, key);
+            clearInterval(watcher);
+            if (r.usage) {
+                const now = Object.assign({ at: Date.now() }, r.usage);
+                if (u.five != null && now.five != null && now.five >= u.five) loopRecordSample(now.five - u.five, (now.week || 0) - (u.week || 0));
+                loop.usage = now;
+            }
+            if (r.killed && loop.desired && loop.desired !== 'running') { // interrotto da pausa/stop: il task torna in To do
+                await update({ current: null, note: 'Task interrotto' }, [{ card_id: next, to: 'todo' }]);
+                return halt(loop.desired);
+            }
+            const res = loopParseResult(r.result);
+            loop.results = Object.assign({}, loop.results, { [next]: res ? String(res.summary || res.blocked || '') : String(r.result).slice(-300) });
+            if (res && res.ok) {
+                loop.done = (loop.done || []).concat(next);
+                await update({ current: null, done: loop.done, results: loop.results }, [{ card_id: next, to: 'review', note: 'Loop: ' + (res.summary || 'fatto') }]);
+            } else {
+                loop.attempts = Object.assign({}, loop.attempts, { [next]: ((loop.attempts || {})[next] || 0) + 1 });
+                if (loop.attempts[next] >= 2) {
+                    loop.failed = (loop.failed || []).concat(next);
+                    await update({ current: null, failed: loop.failed, attempts: loop.attempts, results: loop.results },
+                        [{ card_id: next, to: 'blocked', note: 'Loop: ' + ((res && res.blocked) || 'non riuscito due volte') }]);
+                } else await update({ current: null, attempts: loop.attempts, results: loop.results });
+            }
+        }
+
+        // 3. Controllo generale nella sessione principale
+        await update({ state: 'reviewing', current: null, note: 'Controllo generale' });
+        const recap = loop.order.concat((loop.skipped || []).map(s => s.id)).map(id => {
+            const t = loop.tasks.find(x => x.id === id);
+            if (!t) return '';
+            const st = (loop.done || []).includes(id) ? 'FATTO' : (loop.failed || []).includes(id) ? 'BLOCCATO' : 'SALTATO';
+            return `- #${t.seq} ${t.title} [${st}]: ${(loop.results || {})[id] || ''}`;
+        }).filter(Boolean).join('\n');
+        const r = await loopClaude(loop.dir, [
+            'I task del loop sono finiti. Esito:', recap, '',
+            `Fai un controllo generale in sola lettura: git log e diff del branch ${loop.branch}, coerenza tra le modifiche, cose lasciate a metà.`,
+            'Poi scrivi a Yuri un riepilogo breve: cosa è stato fatto, cosa va provato da lui, cosa è rimasto bloccato e perché.'
+        ].join('\n'), ['--resume', loop.main_session, '--permission-mode', 'plan',
+            '--allowedTools', 'Read,Grep,Glob,Bash(git log:*),Bash(git diff:*),Bash(git status:*),Bash(git branch:*)'], key);
+        await update({ state: 'done', summary: String(r.result || '').slice(0, 4000), note: '', finished_at: new Date().toISOString() });
+    } catch (e) {
+        console.error('Loop ' + key + ': ' + e.message);
+        await update({ state: 'error', note: String(e.message).slice(0, 300) });
+    } finally {
+        loopRuns.delete(key + ':main');
+        loopAwakeRefresh();
+    }
+}
+
+// All'avvio: riprende i loop rimasti a metà (un task interrotto dal riavvio si rifà)
+function loopResumeAll() {
+    for (const l of Object.values(loopsRead())) {
+        if (['running', 'waiting', 'planning', 'reviewing'].includes(l.state)) loopRun(l.key);
+    }
+}
+
 // === REMOTE CONTROL: un server `claude remote-control` per cartella di progetto ===
 // Così i Claude Projects possono far girare un thread su questo PC ("Work locally") e le sessioni
 // si comandano anche dal telefono. Gira in un terminale virtuale (node-pty) perché alla prima volta
@@ -2885,6 +3162,50 @@ function handleRequest(req, res, parsed) {
         return;
     }
 
+    // Loop di programmazione: avvio (con task e opzioni) o ripresa dopo pausa/stop ({key, resume:true}).
+    // Pausa e stop non passano di qui: la board cambia "desired" e il Bridge lo legge da ?bridge=loop_sync.
+    if (req.method === 'POST' && parsed.pathname === '/loop/start') {
+        if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
+        if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(415, { error: 'serve application/json' });
+        const profile = req.ykanProfile;
+        if (!profile) return json(403, { error: 'il loop richiede il Bridge collegato all\'account Ykan' });
+        readBody(req, 2000000).then(raw => {
+            const b = JSON.parse(raw || '{}');
+            const key = String(b.key || '');
+            if (!/^[\w-]{1,80}\|[\w-]{1,80}$/.test(key)) return json(400, { error: 'loop non valido' });
+            const existing = loopsRead()[key];
+            if (loopRuns.has(key + ':main')) return json(200, { ok: true, already: true });
+            if (b.resume) {
+                if (!existing) return json(404, { error: 'loop non trovato su questo PC: avvialo di nuovo' });
+                existing.desired = 'running';
+                loopSave(existing);
+                loopRun(key);
+                return json(200, { ok: true, resumed: true });
+            }
+            const dir = String(b.dir || '');
+            if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return json(400, { error: 'cartella del progetto inesistente su questo PC: ' + (dir || '(nessuna)') });
+            if (!dirAllowed(profile, dir)) return json(403, { error: 'cartella non permessa per questo account' });
+            const tasks = (Array.isArray(b.tasks) ? b.tasks : []).slice(0, 200).map(t => ({
+                id: String(t.id), seq: t.seq, title: String(t.title || '').slice(0, 300), description: String(t.description || '').slice(0, 8000),
+                priority: String(t.priority || 'medium'), label: String(t.label || ''), depends_on: Array.isArray(t.depends_on) ? t.depends_on : [],
+                acceptance: Array.isArray(t.acceptance) ? t.acceptance.map(String) : []
+            }));
+            if (!tasks.length) return json(400, { error: 'nessun task da fare in questa versione' });
+            const o = b.options || {};
+            const loop = {
+                key, bridgeId: profile.bridgeId, dir, project: String(b.project || ''), version: String(b.version || ''),
+                branch: 'loop/' + (String(b.project || 'progetto') + '-' + String(b.version || 'v')).toLowerCase().replace(/[^a-z0-9.-]+/g, '-').replace(/^-+|-+$/g, ''),
+                options: { deploy: o.deploy === 'hosting' ? 'hosting' : 'local',
+                    max_five: Math.min(100, Math.max(10, Number(o.max_five) || 95)), max_week: Math.min(100, Math.max(10, Number(o.max_week) || 95)) },
+                tasks, state: 'planning', desired: 'running', started_at: new Date().toISOString()
+            };
+            loopSave(loop);
+            loopRun(key);
+            json(200, { ok: true, host: os.hostname(), branch: loop.branch });
+        }).catch(e => json(500, { error: String((e && e.message) || e) }));
+        return;
+    }
+
     // Apre la cartella del progetto nel file manager: Esplora risorse, Finder o xdg-open
     if (req.method === 'POST' && parsed.pathname === '/open-folder') {
         if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
@@ -3460,6 +3781,7 @@ server.listen(PORT, '127.0.0.1', () => {
     heartbeat();
     setInterval(heartbeat, HEARTBEAT_MS);
     relayLoop();
+    loopResumeAll(); // loop di programmazione rimasti a metà
     waLoad(); // cosi' la pagina WhatsApp sa subito se la libreria c'e'
     if (waConfig().enabled && fs.existsSync(path.join(WA_DIR, 'auth', 'creds.json'))) {
         waStart().catch(e => { wa.status = 'off'; wa.error = e.message; console.error('WhatsApp non avviato: ' + e.message); });

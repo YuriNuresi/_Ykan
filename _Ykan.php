@@ -318,7 +318,7 @@ const YKAN_RELAY_PATHS = ['/sessions', '/session', '/reviews', '/git', '/claude/
     '/claude/skill/write', '/claude/skill/override', '/claude/skill/copy', '/claude/plugins', '/claude/plugins/toggle',
     '/rc', '/rc/start', '/rc/stop', '/rc/answer', '/rc/autostart',
     '/claude/context', '/claude/context/project', '/claude/mode', '/claude/mode/apply', '/claude/mode/clear', '/claude/mode/suggest', '/git/changes', '/git/diff', '/git/commit', '/git/test', '/git/ai', '/claude/scheduled', '/claude/scheduled/write', '/lanes/paths', '/docs/status', '/claude/providers', '/claude/providers/delete', '/claude/providers/apply', '/claude/providers/test', '/ollama/models',
-    '/desktop-archive', '/desktop/new', '/desktop/resume'];
+    '/desktop-archive', '/desktop/new', '/desktop/resume', '/loop/start'];
 const YKAN_RELAY_WAIT_SECS = 25; // quanto la board aspetta la risposta del PC
 const YKAN_POLL_HOLD_SECS = 8;   // quanto una ?bridge=poll resta aperta se non ci sono comandi
 
@@ -416,6 +416,47 @@ function ykanBridgeEndpoint(): never {
         $pdo->prepare('UPDATE ykan_bridges SET last_seen = NOW(), os = ?, version = ? WHERE id = ?')
             ->execute([mb_substr((string)($in['os'] ?? ''), 0, 40), mb_substr((string)($in['version'] ?? ''), 0, 20), (int)$bridge['id']]);
         $reply(200, ['success' => true, 'name' => $bridge['name'], 'latest' => ykanBridgeZipVersion()]);
+    }
+    // Loop di programmazione: il Bridge manda lo stato e gli spostamenti delle card, riceve "desired"
+    // (running | paused | stopped) deciso dai pulsanti della board. Chiave: "<id progetto>|<id versione>".
+    if ($route === 'loop_sync') {
+        $GLOBALS['ykanUserId'] = (int)$bridge['user_id'];
+        $key = (string)($in['key'] ?? '');
+        if (!preg_match('/^[\w-]{1,80}\|[\w-]{1,80}$/', $key)) $reply(400, ['success' => false, 'error' => 'loop non valido']);
+        $data = loadData();
+        $loop = $data['loops'][$key] ?? null;
+        if (!$loop) $reply(200, ['success' => true, 'loop' => ['desired' => 'stopped']]); // azzerato dalla board
+        $allowed = ['state', 'note', 'order', 'skipped', 'main_session', 'plan_notes', 'sessions', 'current', 'done', 'failed',
+            'attempts', 'results', 'usage', 'waiting_until', 'summary', 'finished_at', 'branch'];
+        foreach ((array)($in['patch'] ?? []) as $k => $v) if (in_array($k, $allowed, true)) $loop[$k] = $v;
+        $loop['bridge_id'] = (int)$bridge['id'];
+        $loop['updated_at'] = date('Y-m-d H:i:s');
+        $colBy = function (string $re) use ($data) {
+            foreach ($data['columns'] as $c) if (preg_match($re, $c['name'])) return $c['id'];
+            return null;
+        };
+        $targets = ['claude_do' => $colBy('/claude\s*do/i'), 'todo' => $colBy('/to\s*do|da\s*fare/i'),
+            'review' => $colBy('/verific|review|test/i') ?? $colBy('/done|fatt|complet/i')];
+        foreach ((array)($in['moves'] ?? []) as $mv) {
+            foreach ($data['cards'] as &$card) {
+                if ($card['id'] !== ($mv['card_id'] ?? '')) continue;
+                $to = (string)($mv['to'] ?? '');
+                if (!empty($targets[$to])) $card['column_id'] = $targets[$to];
+                if ($to === 'blocked') $card['loop_blocked'] = true;
+                if ($to === 'claude_do') unset($card['loop_blocked']);
+                if (!empty($mv['note'])) $card['description'] = rtrim((string)($card['description'] ?? '')) . "\n\n🔁 " . mb_substr((string)$mv['note'], 0, 1000);
+                $sid = (string)($mv['session_id'] ?? '');
+                if (preg_match('/^[0-9a-f-]{36}$/i', $sid)) {
+                    $card['sessions'] = $card['sessions'] ?? [];
+                    $card['sessions'][] = ['id' => $sid, 'at' => date('Y-m-d H:i:s'), 'role' => 'loop'];
+                }
+                $card['updated_at'] = date('Y-m-d H:i:s');
+            }
+            unset($card);
+        }
+        $data['loops'][$key] = $loop;
+        saveData($data);
+        $reply(200, ['success' => true, 'loop' => ['desired' => $loop['desired'] ?? 'running']]);
     }
     // Aggiornamento automatico: lo zip del Bridge, solo ai PC collegati (la cartella downloads non e' pubblica)
     if ($route === 'update_download') {
@@ -3077,6 +3118,49 @@ Rispondi SOLO con JSON: {\"mode_id\":\"id oppure null\",\"reason\":\"una frase i
 
             // Status of several GitHub repos at once (last push, visibility, open issues/PRs).
             // Uses the configured token when present; public repos also work without it.
+            // Loop di programmazione per versione (chiave "<id progetto>|<id versione>"): li fa girare il
+            // Bridge del PC, che aggiorna lo stato con ?bridge=loop_sync e legge qui "desired".
+            'loops_get' => (function() use ($data) {
+                return ['success' => true, 'loops' => (object)($data['loops'] ?? [])];
+            })(),
+            'loop_create' => (function() use (&$data, $input) {
+                $key = (string)($input['key'] ?? '');
+                if (!preg_match('/^[\w-]{1,80}\|[\w-]{1,80}$/', $key)) return ['success' => false, 'error' => 'loop non valido'];
+                $cur = $data['loops'][$key] ?? null;
+                if ($cur && in_array($cur['state'] ?? '', ['planning', 'running', 'waiting', 'reviewing'], true))
+                    return ['success' => false, 'error' => 'Questo loop è già in corso'];
+                $o = (array)($input['options'] ?? []);
+                $data['loops'][$key] = [
+                    'state' => 'starting', 'desired' => 'running', 'created_at' => date('Y-m-d H:i:s'), 'updated_at' => date('Y-m-d H:i:s'),
+                    'bridge_target' => (string)($input['bridge_target'] ?? 'local'), 'tasks_total' => (int)($input['tasks_total'] ?? 0),
+                    'options' => ['deploy' => ($o['deploy'] ?? '') === 'hosting' ? 'hosting' : 'local',
+                        'max_five' => max(10, min(100, (int)($o['max_five'] ?? 95))), 'max_week' => max(10, min(100, (int)($o['max_week'] ?? 95)))],
+                ];
+                saveData($data);
+                return ['success' => true, 'loop' => $data['loops'][$key]];
+            })(),
+            'loop_set' => (function() use (&$data, $input) {
+                $key = (string)($input['key'] ?? '');
+                $want = (string)($input['desired'] ?? '');
+                if (!isset($data['loops'][$key]) || !in_array($want, ['running', 'paused', 'stopped'], true)) return ['success' => false, 'error' => 'loop non valido'];
+                $data['loops'][$key]['desired'] = $want;
+                if ($want === 'running' && in_array($data['loops'][$key]['state'] ?? '', ['paused', 'stopped', 'error'], true)) $data['loops'][$key]['state'] = 'starting';
+                // mai partito sul PC (Bridge spento): si ferma subito, senza aspettare un Bridge che non risponde
+                if ($want !== 'running' && ($data['loops'][$key]['state'] ?? '') === 'starting') $data['loops'][$key]['state'] = $want;
+                $data['loops'][$key]['updated_at'] = date('Y-m-d H:i:s');
+                saveData($data);
+                return ['success' => true, 'loop' => $data['loops'][$key]];
+            })(),
+            // Reset: toglie il loop (e con lui i link alle sue sessioni sul progetto); le card restano dove sono
+            'loop_reset' => (function() use (&$data, $input) {
+                $key = (string)($input['key'] ?? '');
+                $cur = $data['loops'][$key] ?? null;
+                if ($cur && in_array($cur['state'] ?? '', ['planning', 'running', 'waiting', 'reviewing'], true))
+                    return ['success' => false, 'error' => 'Ferma prima il loop (⏹), poi azzeralo'];
+                unset($data['loops'][$key]);
+                saveData($data);
+                return ['success' => true];
+            })(),
             // Ultimo report Skanno per ogni progetto con URL: stessa base dati, tabella sk_scans.
             // Stesso ambito di Skanno (sk_ext_scope): il dominio, o dominio/projects/<nome>.
             'skanno_status' => (function() use ($data) {
@@ -3964,6 +4048,13 @@ $dataJson = json_encode(ykanPublicData($data));
         .ver-name { font-weight: 600; color: var(--text); }
         .ver-tag { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: var(--accent); color: #fff; }
         .ver-count { color: var(--text2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+        /* Loop di programmazione sulla riga della versione */
+        .loop-box { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-size: 11px; color: var(--text2); white-space: nowrap; }
+        .loop-btn { border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 6px; padding: 0 6px; font-size: 11px; line-height: 18px; cursor: pointer; }
+        .loop-btn:hover { border-color: #f97316; }
+        .loop-spin { display: inline-block; color: #f97316; font-size: 14px; line-height: 1; animation: loopSpin 1.6s linear infinite; }
+        @keyframes loopSpin { to { transform: rotate(360deg); } }
+        .loop-note { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
 
         /* Modalità di lavoro */
         .mode-chip { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: rgba(var(--lane, 120,120,120), .22); border: 1px solid rgba(var(--lane, 120,120,120), .45); color: var(--text); cursor: pointer; white-space: nowrap; }
@@ -3995,6 +4086,7 @@ $dataJson = json_encode(ykanPublicData($data));
         .ctx-btn { flex-shrink: 0; border: none; background: transparent; color: var(--text2); cursor: pointer; padding: 0 3px; border-radius: 4px; font-size: 14px; line-height: 18px; opacity: .55; }
         .ctx-btn:hover { opacity: 1; background: var(--bg3); color: var(--text); }
         .swimlane-header > .ctx-btn, .ver-head > .ctx-btn { margin-left: auto; }
+        .ver-head > .loop-box + .ctx-btn { margin-left: 4px; } /* il loop è già a destra: la chiave gli sta accanto */
         .ctx-sep { height: 1px; background: var(--border); margin: 4px 6px; }
         .ctx-head { padding: 4px 10px 2px; font-size: 11px; color: var(--text2); text-transform: uppercase; letter-spacing: .04em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -5577,6 +5669,32 @@ $dataJson = json_encode(ykanPublicData($data));
         </div>
     </div>
 
+    <!-- Loop di programmazione: configurazione prima del ▶ -->
+    <div id="loopModal" class="modal-overlay">
+        <div class="modal" style="max-width:560px">
+            <h2>🔁 Loop — <span id="loopName"></span></h2>
+            <div id="loopTasks" style="font-size:12px;color:var(--text2);margin-bottom:10px"></div>
+            <div class="form-group">
+                <label>Dove va il lavoro</label>
+                <label style="font-size:13px;display:flex;gap:6px;align-items:center"><input type="radio" name="loopDeploy" value="local" checked style="width:auto"> Solo in locale (commit sul branch del loop)</label>
+                <label style="font-size:13px;display:flex;gap:6px;align-items:center"><input type="radio" name="loopDeploy" value="hosting" style="width:auto"> Carica su hosting a fine task</label>
+            </div>
+            <div class="form-group" style="display:flex;gap:12px">
+                <label style="flex:1">Uso massimo 5 ore (%)<input type="number" id="loopMaxFive" min="10" max="100" value="95"></label>
+                <label style="flex:1">Uso massimo settimana (%)<input type="number" id="loopMaxWeek" min="10" max="100" value="95"></label>
+            </div>
+            <div style="font-size:12px;color:var(--text2);border:1px solid var(--border);border-radius:8px;padding:8px 10px">
+                Il Bridge del PC apre una sessione principale che ordina i task (prima Bug e Urgent), poi fa un task alla volta in una sessione sua,
+                senza chiedere conferme e solo nella cartella del progetto. Prima di ogni task controlla l'uso del piano: se supererebbe le soglie
+                aspetta il reset e riparte da solo. Il PC non va in stand-by finché il loop lavora.
+            </div>
+            <div class="modal-actions">
+                <button type="button" class="btn" onclick="closeLoopModal()">Annulla</button>
+                <button type="button" class="btn btn-primary" id="loopGo" onclick="loopStart()">▶ Avvia loop</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Skanno: test falliti dell'ultimo report → task da creare -->
     <div id="skannoModal" class="modal-overlay">
         <div class="modal" style="max-width:680px">
@@ -5869,7 +5987,7 @@ $dataJson = json_encode(ykanPublicData($data));
             });
             if (res.status === 401 && YKAN_USER) { location.reload(); return { success: false }; } // sessione scaduta: torna alla pagina di accesso
             const result = await res.json();
-            const silentActions = ['get_data', 'gemini_analyze', 'ai_status', 'claude_execute', 'claude_status', 'list_themes', 'burndown_data', 'loose_ends', 'link_session', 'session_state', 'github_repo_status', 'bridge_list', 'bridge_pair_code', 'memory_review_get', 'memory_snapshot_save', 'memory_proposal_state', 'memory_proposals_save', 'claude_news', 'skanno_status', 'skanno_issues'];
+            const silentActions = ['get_data', 'gemini_analyze', 'ai_status', 'claude_execute', 'claude_status', 'list_themes', 'burndown_data', 'loose_ends', 'link_session', 'session_state', 'github_repo_status', 'bridge_list', 'bridge_pair_code', 'memory_review_get', 'memory_snapshot_save', 'memory_proposal_state', 'memory_proposals_save', 'claude_news', 'skanno_status', 'skanno_issues', 'loops_get'];
             if (result.success) {
                 if (!silentActions.includes(action)) {
                     toast('Salvato', 'success');
@@ -5883,6 +6001,175 @@ $dataJson = json_encode(ykanPublicData($data));
             return { success: false, error: e.message };
         }
     }
+
+    // === LOOP DI PROGRAMMAZIONE ===
+    // Uno per versione (chiave "<id progetto>|<id versione>"). Lo fa girare il Bridge del PC; qui solo
+    // comandi (▶ ⏸ ⏹ ↺) e stato, riletto ogni 20 s mentre c'è un loop attivo.
+    const LOOP_ACTIVE = ['starting', 'planning', 'running', 'waiting', 'reviewing'];
+    let loopKey = null;
+
+    // progetti senza versioni: la riga "Attuale" ha id vuoto, nella chiave diventa "attuale"
+    const loopVid = ver => ver.id || 'attuale';
+    function loopOf(lane, ver) { return (boardData.loops || {})[lane.id + '|' + loopVid(ver)] || null; }
+    function loopVerById(lane, vid) { return laneVersions(lane).find(v => loopVid(v) === vid); }
+
+    function loopTasksFor(lane, ver) {
+        const cols = boardData.columns.filter(c => /to\s*do|da\s*fare|claude\s*do/i.test(c.name)).map(c => c.id);
+        return boardData.cards.filter(c => !c.archived && c.swimlane_id === lane.id && cardVersion(c, lane) === ver.id && cols.includes(c.column_id));
+    }
+
+    function loopVerHtml(lane, ver) {
+        const l = loopOf(lane, ver);
+        const k = `'${lane.id}','${loopVid(ver)}'`;
+        const b = (ic, title, fn) => `<button type="button" class="loop-btn" title="${title}" onclick="event.stopPropagation();${fn}(${k})">${ic}</button>`;
+        const sess = l && l.main_session ? `<button type="button" class="loop-btn" title="Apri la sessione principale del loop in Claude Desktop" onclick="event.stopPropagation();loopOpenSession('${lane.id}','${escHtml(l.main_session)}')">🗂 Sessione</button>` : '';
+        if (!l) return `<span class="loop-box">${b('▶', 'Avvia il loop di programmazione su questa versione', 'openLoopModal')}</span>`;
+        const total = (l.order || []).length || l.tasks_total || 0;
+        const progress = total ? `${(l.done || []).length}/${total}` : '';
+        const note = escHtml(l.note || '');
+        if (LOOP_ACTIVE.includes(l.state)) {
+            const wait = l.state === 'waiting' && l.waiting_until
+                ? `⏳ reset alle ${new Date(l.waiting_until * 1000).toLocaleString('it-IT', { weekday: 'short', hour: '2-digit', minute: '2-digit' })}`
+                : `<span class="loop-spin" title="Claude sta lavorando">✳</span>`;
+            const usage = l.usage && l.usage.five != null ? ` · ${l.usage.five}% 5h · ${l.usage.week}% sett.` : '';
+            const pending = l.desired !== 'running' ? ' · si ferma a fine passo' : '';
+            return `<span class="loop-box" title="${note}">${wait} ${progress}<span class="loop-note">${usage}${pending}</span>
+                ${b('📜 Segui', 'Mostra nel terminale in basso la sessione che sta lavorando adesso', 'loopFollow')}
+                ${b('⏸', 'Pausa: si ferma e riprende da qui con ▶', 'loopPause')}${b('⏹', 'Stop: si ferma; con ▶ riparte da capo sui task rimasti', 'loopStop')}${sess}</span>`;
+        }
+        const label = { paused: '⏸ in pausa', stopped: '⏹ fermo', done: '✅ finito', error: '⚠️ errore' }[l.state] || l.state;
+        const play = l.state === 'done' ? '' : b('▶', l.state === 'paused' ? 'Riprendi il loop' : 'Riavvia il loop sui task rimasti', l.state === 'paused' ? 'loopResume' : 'openLoopModal');
+        return `<span class="loop-box" title="${note}">${label} ${progress}${l.failed && l.failed.length ? ` · ${l.failed.length} bloccati` : ''}
+            ${play}${sess}${b('↺', 'Reset: toglie il loop e i link alle sue sessioni', 'loopReset')}</span>`;
+    }
+
+    function openLoopModal(laneId, verId) {
+        const lane = boardData.swimlanes.find(l => l.id === laneId);
+        const ver = lane && loopVerById(lane, verId);
+        if (!lane || !ver) return;
+        const tasks = loopTasksFor(lane, ver);
+        loopKey = laneId + '|' + verId;
+        document.getElementById('loopName').textContent = lane.name + ' · ' + ver.name;
+        document.getElementById('loopTasks').innerHTML = tasks.length
+            ? `${tasks.length} task in To do / Claude Do: ${tasks.slice(0, 8).map(c => '#' + c.seq + ' ' + escHtml(c.title)).join(' · ')}${tasks.length > 8 ? ' …' : ''}`
+            : '⚠️ Nessun task in To do o Claude Do in questa versione.';
+        const prev = loopOf(lane, ver);
+        if (prev && prev.options) {
+            document.querySelector(`input[name="loopDeploy"][value="${prev.options.deploy === 'hosting' ? 'hosting' : 'local'}"]`).checked = true;
+            document.getElementById('loopMaxFive').value = prev.options.max_five || 95;
+            document.getElementById('loopMaxWeek').value = prev.options.max_week || 95;
+        }
+        document.getElementById('loopGo').disabled = !tasks.length || !lane.local_path;
+        if (!lane.local_path) document.getElementById('loopTasks').innerHTML += '<br>⚠️ Il progetto non ha una cartella su questo PC: collegala prima.';
+        document.getElementById('loopModal').classList.add('active');
+    }
+    function closeLoopModal() { document.getElementById('loopModal').classList.remove('active'); loopKey = null; }
+
+    async function loopStart() {
+        if (!loopKey) return;
+        const [laneId, verId] = loopKey.split('|');
+        const lane = boardData.swimlanes.find(l => l.id === laneId);
+        const ver = loopVerById(lane, verId);
+        const tasks = loopTasksFor(lane, ver);
+        const options = { deploy: document.querySelector('input[name="loopDeploy"]:checked').value,
+            max_five: +document.getElementById('loopMaxFive').value || 95, max_week: +document.getElementById('loopMaxWeek').value || 95 };
+        const key = loopKey;
+        closeLoopModal();
+        const c = await api('loop_create', { key, options, tasks_total: tasks.length, bridge_target: bridgeTarget });
+        if (!c.success) return;
+        const label = id => (boardData.labels.find(x => x.id === id) || {}).name || '';
+        const seqOf = id => (boardData.cards.find(x => x.id === id) || {}).seq;
+        try {
+            const r = await bridgeFetch('/loop/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+                key, dir: lane.local_path, project: lane.name, version: ver.name, options,
+                tasks: tasks.map(t => ({ id: t.id, seq: t.seq, title: t.title, description: t.description || '', priority: t.priority,
+                    label: label(t.label_id), depends_on: (t.depends_on || []).map(d => seqOf(d) || d), acceptance: t.acceptance || [] }))
+            }) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+            toast('Loop avviato' + (j.branch ? ' · branch ' + j.branch : ''), 'success');
+        } catch (e) {
+            await api('loop_set', { key, desired: 'stopped' });
+            toast('Loop non avviato: ' + e.message + ' (serve il Bridge acceso e collegato)', 'error');
+        }
+        loopRefresh();
+    }
+
+    async function loopResume(laneId, verId) {
+        const key = laneId + '|' + verId;
+        await api('loop_set', { key, desired: 'running' });
+        try {
+            const r = await bridgeFetch('/loop/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key, resume: true }) });
+            const j = await r.json();
+            if (!r.ok) throw new Error(j.error || 'HTTP ' + r.status);
+        } catch (e) { toast('Ripresa non riuscita: ' + e.message, 'error'); }
+        loopRefresh();
+    }
+    async function loopPause(laneId, verId) {
+        await api('loop_set', { key: laneId + '|' + verId, desired: 'paused' });
+        toast('Pausa chiesta: il loop si ferma entro 30 secondi (un task in corso torna in To do)', 'success');
+        loopRefresh();
+    }
+    async function loopStop(laneId, verId) {
+        if (!confirm('Fermare il loop? Il task in corso torna in To do; con ▶ potrai riavviarlo sui task rimasti.')) return;
+        await api('loop_set', { key: laneId + '|' + verId, desired: 'stopped' });
+        loopRefresh();
+    }
+    async function loopReset(laneId, verId) {
+        if (!confirm('Azzerare il loop? Spariscono stato e link alle sue sessioni; le card restano dove sono.')) return;
+        const r = await api('loop_reset', { key: laneId + '|' + verId });
+        if (r.success) loopRefresh();
+    }
+    // Segui: scheda PowerShell nel terminale in basso che legge la trascrizione della sessione
+    // mentre viene scritta (~/.claude/projects/**/<id>.jsonl): testi di Claude e strumenti usati.
+    // Segue il task in corso, o la sessione principale mentre pianifica / fa il controllo finale.
+    function loopFollow(laneId, vid) {
+        const lane = boardData.swimlanes.find(l => l.id === laneId);
+        const l = (boardData.loops || {})[laneId + '|' + vid];
+        if (!lane || !l) return;
+        const sid = (l.current && (l.sessions || {})[l.current]) || l.main_session;
+        if (!sid || !/^[0-9a-f-]{36}$/i.test(sid)) return toast('Nessuna sessione da seguire in questo momento', 'error');
+        if (bridgeIsRemote()) return toast('Segui funziona solo su "Questo computer"', 'error');
+        const card = l.current && boardData.cards.find(c => c.id === l.current);
+        const ps = [
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $sid='" + sid + "'; $f=$null",
+            "Write-Host ('Seguo la sessione ' + $sid + ' (Ctrl+C per smettere)') -ForegroundColor DarkGray",
+            "while (-not $f) { $f = Get-ChildItem \"$env:USERPROFILE\\.claude\\projects\" -Recurse -Filter \"$sid.jsonl\" -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $f) { Start-Sleep 2 } }",
+            "Get-Content -LiteralPath $f.FullName -Encoding UTF8 -Wait | ForEach-Object { try { $o = $_ | ConvertFrom-Json } catch { return }; "
+            + "if ($o.type -eq 'assistant') { foreach ($c in $o.message.content) { "
+            + "if ($c.type -eq 'text') { Write-Host ''; Write-Host $c.text -ForegroundColor White } "
+            + "elseif ($c.type -eq 'tool_use') { $i = $c.input; $d = if ($i.file_path) { $i.file_path } elseif ($i.command) { $i.command } elseif ($i.pattern) { $i.pattern } elseif ($i.description) { $i.description } else { '' }; "
+            + "Write-Host ('  > ' + $c.name + ' ' + (\"$d\" -split \"`n\")[0]) -ForegroundColor DarkYellow } } } }"
+        ].join('; ');
+        openTerminalModal(laneId, { launch: 'powershell', command: ps });
+        toast('Segui: ' + (card ? '#' + card.seq + ' ' + card.title : 'sessione principale del loop'), 'success');
+    }
+
+    function loopOpenSession(laneId, sessionId) {
+        const lane = boardData.swimlanes.find(l => l.id === laneId) || {};
+        bridgeFetch('/desktop/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId, dir: lane.local_path || '' }) })
+            .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+            .catch(() => { window.location.href = 'claude://resume?session=' + encodeURIComponent(sessionId); });
+    }
+
+    // Stato dei loop dalla board: al rientro sulla scheda e ogni 20 s finché ce n'è uno attivo.
+    // Le card spostate dal loop arrivano con i dati completi, solo quando qualcosa è cambiato.
+    let loopSig = '';
+    async function loopRefresh() {
+        const res = await api('loops_get');
+        if (!res.success) return;
+        const sig = JSON.stringify(res.loops);
+        if (sig === loopSig) return;
+        const moved = loopSig !== '';
+        loopSig = sig;
+        boardData.loops = res.loops;
+        if (moved) {
+            const d = await api('get_data');
+            if (d.success) { boardData = d.data || d; boardData.loops = res.loops; lanePathsApply(); }
+        }
+        render();
+    }
+    setInterval(() => { if (Object.values(boardData.loops || {}).some(l => LOOP_ACTIVE.includes(l.state))) loopRefresh(); }, 20000);
 
     // === SKANNO ===
     // 🔍 apre il sito con #skanno-auto: l'extension Skanno lo scansiona e passa al report.
@@ -6077,6 +6364,7 @@ $dataJson = json_encode(ykanPublicData($data));
                     <span class="ver-name">${escHtml(ver.name)}</span>
                     ${vi === 0 ? '<span class="ver-tag">attuale</span>' : ''}
                     <span class="ver-count">${summary}</span>
+                    ${loopVerHtml(lane, ver)}
                     <button type="button" class="ctx-btn" title="Azioni (anche col tasto destro)" onclick="ctxFromButton(event)"><i class="ti ti-tool" aria-hidden="true"></i></button>
                 </div>
                 <div class="cells-row">
@@ -9345,6 +9633,8 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
             ykanLogAdd('net', 'Terminale aperto: ' + lane.name, 'bridge');
             fitAddon.fit();
             socket.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+            // context.command: riga da eseguire appena la shell è pronta (es. "segui" del loop)
+            if (context.command) setTimeout(() => socket.send(JSON.stringify({ type: 'input', data: context.command + '\r' })), 900);
         };
         socket.onmessage = ev => {
             const msg = JSON.parse(ev.data);
@@ -13401,7 +13691,7 @@ ${epicRows}</div>`);
 
     // voto Skanno nell'header: all'avvio e quando si torna su Ykan dopo una scansione
     skannoLoad();
-    window.addEventListener('focus', () => skannoLoad());
+    window.addEventListener('focus', () => { skannoLoad(); loopRefresh(); });
 
     // Enter key for Gemini custom input
     document.getElementById('geminiCustom').addEventListener('keypress', (e) => {
