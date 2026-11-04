@@ -5992,7 +5992,7 @@ $dataJson = json_encode(ykanPublicData($data));
     // === RENDER ===
     function render() {
         const board = document.getElementById('board');
-        const activeCards = boardData.cards.filter(c => !c.archived);
+        const activeCards = boardData.cards.filter(c => !c.archived && cardPassesFilters(c));
 
         board.innerHTML = boardData.swimlanes
             .sort((a, b) => a.position - b.position)
@@ -13419,7 +13419,13 @@ ${epicRows}</div>`);
     }
 
     // === FILTERS ===
+    // I filtri agiscono sui dati, non sul DOM: render() tiene solo le card che passano,
+    // così anche i conteggi di colonne e versioni (pure a progetti chiusi) seguono il filtro.
     function applyFilters() {
+        render();
+    }
+
+    function cardPassesFilters(card) {
         const search = document.getElementById('searchInput').value.toLowerCase();
         const labelFilter = document.getElementById('filterLabel').value;
         const priorityFilter = document.getElementById('filterPriority').value;
@@ -13428,11 +13434,7 @@ ${epicRows}</div>`);
         const today = new Date().toISOString().split('T')[0];
         const weekEnd = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
 
-        document.querySelectorAll('.card[data-card-id]').forEach(cardEl => {
-            const cardId = cardEl.dataset.cardId;
-            const card = boardData.cards.find(c => c.id === cardId);
-            if (!card) return;
-
+        {
             let show = true;
 
             // Search filter
@@ -13463,18 +13465,7 @@ ${epicRows}</div>`);
                 else if (String(card.epic || '') !== epicFilter) show = false;
             }
 
-            cardEl.classList.toggle('filtered-out', !show);
-        });
-
-        // Auto-expand swimlanes with visible results
-        const hasActiveFilters = search || labelFilter || priorityFilter || dueFilter || epicFilter;
-        if (hasActiveFilters) {
-            document.querySelectorAll('.swimlane').forEach(swimlane => {
-                const visibleCards = swimlane.querySelectorAll('.card[data-card-id]:not(.filtered-out)');
-                if (visibleCards.length > 0) {
-                    swimlane.classList.remove('collapsed');
-                }
-            });
+            return show;
         }
     }
 
