@@ -222,7 +222,7 @@ async function heartbeat() {
 // controlli di sempre) e rimanda la risposta (?bridge=result). Solo i percorsi di questo elenco,
 // lo stesso che controlla il server: letture, apertura di Claude Desktop e file di memoria
 // (solo quelli ammessi da memoryPath, con backup), niente shell.
-const RELAY_PATHS = new Set(['/sessions', '/session', '/reviews', '/git', '/claude/skills', '/claude/skill',
+const RELAY_PATHS = new Set(['/sessions', '/sessions/search', '/session', '/reviews', '/git', '/claude/skills', '/claude/skill',
     '/claude/memory', '/claude/memory/file', '/claude/memory/write', '/claude/memory/delete',
     '/claude/skill/write', '/claude/skill/override', '/claude/skill/copy', '/claude/plugins', '/claude/plugins/toggle',
     '/rc', '/rc/start', '/rc/stop', '/rc/answer', '/rc/autostart',
@@ -1581,6 +1581,70 @@ function listSessions(localPath) {
         .sort((a, b) => new Date(b.modified) - new Date(a.modified));
     saveAnalysisCache();
     return result;
+}
+
+// === RICERCA NELLE SESSIONI PASSATE (#552) ===
+// Scansione dei ~/.claude/projects/**/*.jsonl con cache in memoria per file (size+mtime):
+// alla ricerca successiva si rileggono solo i file cambiati. Niente SQLite: l'exe resta senza moduli nativi.
+const sessTextCache = new Map(); // full -> { size, mtimeMs, cwd, lines: [{ ts, role, text }] }
+
+function sessionTextLines(full, stat) {
+    const hit = sessTextCache.get(full);
+    if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit;
+    const out = { size: stat.size, mtimeMs: stat.mtimeMs, cwd: '', lines: [] };
+    let raw = '';
+    try { raw = fs.readFileSync(full, 'utf8'); } catch (_) { return out; }
+    for (const l of raw.split('\n')) {
+        if (!l || (l.indexOf('"user"') < 0 && l.indexOf('"assistant"') < 0)) continue;
+        let o; try { o = JSON.parse(l); } catch (_) { continue; }
+        if (!out.cwd && o.cwd) out.cwd = o.cwd;
+        if ((o.type !== 'user' && o.type !== 'assistant') || !o.message || o.isMeta) continue;
+        const c = o.message.content;
+        let t = '';
+        if (typeof c === 'string') t = c;
+        else if (Array.isArray(c)) t = c.filter(x => x && x.type === 'text' && typeof x.text === 'string').map(x => x.text).join('\n');
+        t = cleanText(t);
+        if (t) out.lines.push({ ts: o.timestamp || '', role: o.type, text: t });
+    }
+    sessTextCache.set(full, out);
+    return out;
+}
+
+function searchSessions(q, dir, limit) {
+    const words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return [];
+    const root = path.join(os.homedir(), '.claude', 'projects');
+    let dirs;
+    try { dirs = dir ? [claudeProjectDirName(dir)] : fs.readdirSync(root); } catch (_) { return []; }
+    const titleIndex = buildTitleIndex();
+    const results = [];
+    for (const d of dirs) {
+        const base = path.join(root, d);
+        let files; try { files = fs.readdirSync(base).filter(f => f.endsWith('.jsonl')); } catch (_) { continue; }
+        for (const f of files) {
+            const full = path.join(base, f);
+            let stat; try { stat = fs.statSync(full); } catch (_) { continue; }
+            const s = sessionTextLines(full, stat);
+            const id = f.replace(/\.jsonl$/, '');
+            let hits = 0, first = null;
+            for (const ln of s.lines) {
+                const low = ln.text.toLowerCase();
+                if (!words.every(w => low.includes(w))) continue;
+                hits++;
+                if (!first) first = ln;
+            }
+            if (!first) continue;
+            // riga trovata: un pezzo di testo attorno alla prima parola
+            const low = first.text.toLowerCase(), at = Math.max(0, low.indexOf(words[0]));
+            const from = Math.max(0, at - 80);
+            const snippet = (from > 0 ? '…' : '') + first.text.slice(from, at + 160).replace(/\s+/g, ' ').trim() + (at + 160 < first.text.length ? '…' : '');
+            const meta = titleIndex.get(id);
+            results.push({ id, dir: s.cwd || '', project: d, title: (meta && meta.title) || '', date: first.ts || stat.mtime.toISOString(),
+                modified: stat.mtime.toISOString(), role: first.role, snippet, hits });
+        }
+    }
+    results.sort((a, b) => new Date(b.modified) - new Date(a.modified));
+    return results.slice(0, limit || 50);
 }
 
 // === TRASCRIZIONE + ANALISI AI DI UNA SESSIONE ===
@@ -3767,6 +3831,14 @@ function handleRequest(req, res, parsed) {
             json(r.conflict ? 409 : 200, r.conflict ? { error: 'il file è cambiato dopo che l\'hai aperto: ricaricalo', sha: r.sha } : r);
         }).catch(e => json(400, { error: String((e && e.message) || e) }));
         return;
+    }
+
+    if (req.method === 'GET' && parsed.pathname === '/sessions/search') {
+        try {
+            const q = String(parsed.query.q || '').trim();
+            if (q.length < 2) return json(400, { error: 'scrivi almeno 2 caratteri' });
+            return json(200, { results: searchSessions(q, parsed.query.dir ? String(parsed.query.dir) : '', 60) });
+        } catch (e) { return json(500, { error: String((e && e.message) || e) }); }
     }
 
     if (req.method === 'GET' && parsed.pathname === '/sessions') {

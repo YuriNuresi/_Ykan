@@ -313,7 +313,7 @@ const YKAN_BRIDGE_ONLINE_SECS = 60;
 // e rimanda la risposta con ?bridge=result. Solo i percorsi di questo elenco (lo stesso che il
 // Bridge controlla a sua volta): letture, apertura di Claude Desktop, file di memoria, skill e plugin
 // (con backup e conferma nella board), niente shell libera.
-const YKAN_RELAY_PATHS = ['/sessions', '/session', '/reviews', '/git', '/claude/skills', '/claude/skill',
+const YKAN_RELAY_PATHS = ['/sessions', '/sessions/search', '/session', '/reviews', '/git', '/claude/skills', '/claude/skill',
     '/claude/memory', '/claude/memory/file', '/claude/memory/write', '/claude/memory/delete',
     '/claude/skill/write', '/claude/skill/override', '/claude/skill/copy', '/claude/plugins', '/claude/plugins/toggle',
     '/rc', '/rc/start', '/rc/stop', '/rc/answer', '/rc/autostart',
@@ -7174,6 +7174,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
             lane.local_path ? { label: 'Commit e push…', icon: '📝', action: () => gitCommitOpen(lane.id) } : null,
             lane.local_path ? { label: 'Documentazione', icon: '📚', sub: docsMenuItems(lane) } : null,
             lane.local_path ? { label: 'Sessioni Claude Code', icon: '🕒', action: () => openSessionsModal(lane.id) } : null,
+            lane.local_path ? { label: 'Cerca nelle sessioni', icon: '🔎', action: () => sessSearchOpen(lane) } : null,
             { label: 'Documentazione per l\'AI', icon: '📄', action: () => openDocsModal(lane.id) },
             { label: 'Collegamenti (cartella, repo, URL)', icon: '🔗', action: () => openProjectsModal(lane.id) },
             '-',
@@ -7245,6 +7246,60 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
             ov.remove();
             openTerminalModal(lane.id, { launch: 'claude', sessionId, prompt: 'Usa la skill ykan-docs con argomento "sessione": salva le note di progettazione di questa sessione. Non fare commit.' });
         });
+    }
+
+    // 🔎 Ricerca nelle sessioni passate di Claude Code (#552): il Bridge scansiona i .jsonl
+    // (cache per file, la prima ricerca è lenta) e restituisce sessione, data, cartella e riga trovata.
+    function sessSearchOpen(lane) {
+        const ov = document.createElement('div');
+        ov.className = 'modal-overlay active';
+        ov.innerHTML = `<div class="modal" style="max-width:760px">
+            <h2>🔎 Cerca nelle sessioni</h2>
+            <div style="display:flex;gap:8px;margin:10px 0">
+                <input id="ssQ" type="text" placeholder="Parole da cercare (tutte presenti nella stessa riga)…" style="flex:1">
+                <select id="ssScope"><option value="lane">Solo ${escHtml(lane.name)}</option><option value="all">Tutti i progetti</option></select>
+                <button class="btn btn-primary" data-x="go">Cerca</button>
+            </div>
+            <div id="ssOut" style="max-height:60vh;overflow:auto;font-size:13px"></div>
+            <div style="display:flex;justify-content:flex-end;margin-top:10px"><button class="btn" data-x="no">Chiudi</button></div></div>`;
+        document.body.appendChild(ov);
+        const q = ov.querySelector('#ssQ'), out = ov.querySelector('#ssOut');
+        let results = [];
+        const go = async () => {
+            const text = q.value.trim();
+            if (text.length < 2) { out.innerHTML = '<p style="color:var(--text2)">Scrivi almeno 2 caratteri.</p>'; return; }
+            out.innerHTML = '<p style="color:var(--text2)">Cerco… (la prima ricerca legge tutte le sessioni e può metterci qualche secondo)</p>';
+            const scope = ov.querySelector('#ssScope').value;
+            try {
+                const r = await bridgeFetch('/sessions/search?q=' + encodeURIComponent(text) + (scope === 'lane' ? '&dir=' + encodeURIComponent(lane.local_path) : ''));
+                const d = await r.json();
+                if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+                results = d.results || [];
+            } catch (e) { out.innerHTML = '<p style="color:var(--danger,#e55)">Bridge non raggiungibile o errore: ' + escHtml(e.message) + '</p>'; return; }
+            if (!results.length) { out.innerHTML = '<p style="color:var(--text2)">Nessuna sessione trovata.</p>'; return; }
+            out.innerHTML = results.map((s, i) => `<div style="padding:8px 4px;border-bottom:1px solid var(--border,#3333)">
+                <div style="display:flex;gap:8px;align-items:center">
+                    <b style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(s.title || s.id)}</b>
+                    <span style="color:var(--text2);white-space:nowrap">${escHtml(new Date(s.date).toLocaleString('it-IT'))}</span>
+                    <button class="btn" data-x="open" data-i="${i}">🗂 Riapri</button>
+                </div>
+                <div style="color:var(--text2);font-size:12px">${escHtml(s.dir || s.project)} · ${s.role === 'user' ? '👤 tu' : '🤖 Claude'}${s.hits > 1 ? ' · ' + s.hits + ' righe' : ''}</div>
+                <div style="margin-top:3px">${escHtml(s.snippet)}</div></div>`).join('');
+        };
+        q.addEventListener('keydown', e => { if (e.key === 'Enter') go(); if (e.key === 'Escape') ov.remove(); });
+        ov.addEventListener('click', e => {
+            const x = e.target.dataset && e.target.dataset.x;
+            if (e.target === ov || x === 'no') { ov.remove(); return; }
+            if (x === 'go') go();
+            if (x === 'open') {
+                const s = results[+e.target.dataset.i];
+                if (!s) return;
+                bridgeFetch('/desktop/resume', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: s.id, dir: s.dir || lane.local_path || '' }) })
+                    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); toast('Sessione riaperta in Claude Desktop', 'success'); })
+                    .catch(() => { window.location.href = 'claude://resume?session=' + encodeURIComponent(s.id); });
+            }
+        });
+        q.focus();
     }
 
     // Un solo listener sulla board: sceglie il menu in base a cosa c'è sotto il mouse

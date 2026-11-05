@@ -7,6 +7,9 @@ Formato [Keep a Changelog](https://keepachangelog.com/it/1.1.0/). Le versioni de
 
 ## [Non rilasciato]
 
+### Aggiunto
+- 🔎 Cerca nelle sessioni (Bridge 0.9.10): `GET /sessions/search?q=…&dir=…` cerca nei testi tuoi e di Claude dei `~/.claude/projects/**/*.jsonl` (tutte le parole nella stessa riga), con cache per file che rilegge solo quelli cambiati. Voce nel menu del progetto: risultati con sessione, data, cartella e riga trovata, tasto «🗂 Riapri» in Claude Desktop; ambito «solo questo progetto» o «tutti».
+
 ### Cambiato
 - ▶ su una card e «↻ Aggiorna» su un documento non partono più subito: chiedono conferma («Sì» / «No») in un riquadro sopra la chat.
 - ▶ della mod: se Claude Desktop non avvia da sé la sessione annidata (lo fa solo dopo un messaggio di Yuri, non dopo un clic nel pannello), la propone come scheda «New task» annidata da avviare con un clic; il Bridge resta la riserva se nemmeno la proposta riesce.
