@@ -1312,7 +1312,8 @@ function applyBaseMode(mode) {
             const n = p.name + ':' + sk.name;
             if (w === 'all' || (w && w.has(n))) { delete ov[n]; sum.skillsKept++; } else { ov[n] = 'user-invocable-only'; sum.skillsHidden++; }
         }
-        if (w !== 'all') for (const a of p.agents) { deny.push('Agent(' + p.name + ':' + a.name + ')'); sum.agentsOff++; }
+        // agenti tenuti: plugin intero ('all') o elencati nella modalità come "plugin:agente"
+        if (w !== 'all') for (const a of p.agents.filter(a => !(w && w.has(p.name + ':' + a.name)))) { deny.push('Agent(' + p.name + ':' + a.name + ')'); sum.agentsOff++; }
         for (const h of p.hookList) { hooksOff.push(h.id); sum.hooksOff++; }
     }
     for (const sk of listSkills('')) {
