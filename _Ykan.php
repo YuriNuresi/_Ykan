@@ -6621,7 +6621,7 @@ $dataJson = json_encode(ykanPublicData($data));
 
     let modeCatErr = '';
     async function modeLoadCatalog() {
-        try { modeCat = await ctxCall('/claude/mode?catalog=1'); modeCatErr = ''; }
+        try { modeCat = await ctxCall('/claude/mode?catalog=1'); modeCatErr = ''; modeSyncSkill(); }
         catch (e) { modeCat = null; modeCatErr = (e && e.message) || String(e); console.warn('Modalità: catalogo non letto:', modeCatErr); }
         if (claudeTabName === 'modes') claudeRenderBody();
     }
@@ -6634,18 +6634,28 @@ $dataJson = json_encode(ykanPublicData($data));
         }
         return out;
     }
-    // Stima token di una selezione: skill tenute + agenti e comandi dei plugin accesi
-    function modeTokens(sel) {
-        if (!modeCat) return 0;
-        let t = 0;
+    // Token di una modalità con /modalità: all'avvio regole + indice (nome e descrizione delle skill),
+    // "tutto" = anche il testo intero di ogni skill (si legge solo quando serve)
+    function modeTokenInfo(sel, rules) {
+        const r = { start: Math.ceil(String(rules || '').length / 4) + 60, full: 0 };
+        if (!modeCat) return r;
         for (const p of modeCat.plugins) {
             const v = sel.plugins[p.key];
             if (!v) continue;
-            t += p.baseTokens || 0;
-            for (const sk of p.skills) if (v === 'all' || v.includes(p.name + ':' + sk.name)) t += sk.tokens;
+            for (const sk of p.skills) if (v === 'all' || v.includes(p.name + ':' + sk.name)) { r.start += sk.tokens + 15; r.full += sk.bodyTokens || 0; }
         }
-        for (const sk of modeCat.skills) if (sel.skills.includes(sk.name)) t += sk.tokens;
-        return t;
+        for (const sk of modeCat.skills) if (sel.skills.includes(sk.name)) { r.start += sk.tokens + 15; r.full += sk.bodyTokens || 0; }
+        r.full += r.start;
+        return r;
+    }
+    function modeTokens(sel) { return modeTokenInfo(sel, sel.description).start; }
+    function modeTokHtml(sel, rules) {
+        const t = modeTokenInfo(sel, rules);
+        return `~${ctxK(t.start)} token all'avvio · ~${ctxK(t.full)} se legge tutte le skill`;
+    }
+    // Le modalità di Ykan → ~/.claude/skills/modalità/modes.json (letto da /modalità)
+    function modeSyncSkill() {
+        ctxCall('/claude/mode/sync', { modes: workModes() }).catch(e => console.warn('Modalità: sync per /modalità non riuscito:', e.message));
     }
 
     // ---- Pagina Claude → Modalità ----
@@ -6668,7 +6678,7 @@ $dataJson = json_encode(ykanPublicData($data));
             const nt = (boardData.cards || []).filter(c => c.work_mode_id === m.id && !c.archived).length;
             return `<div class="mode-card">
                 <h4><span>${escHtml(m.icon || '🎛️')}</span>${escHtml(m.name)}
-                    <span class="mode-tok">${np} plugin · ${ns} skill scelte · ~${ctxK(modeTokens(sel))} token</span></h4>
+                    <span class="mode-tok">${ns} skill · ${modeTokHtml(sel, m.description)}</span></h4>
                 ${m.description ? `<div class="dash-sub" style="margin-top:4px">${escHtml(m.description)}</div>` : ''}
                 <div class="dash-sub" style="margin-top:4px">${base && base.id === m.id ? '🏁 <b>Base di tutte le sessioni</b> · ' : ''}${nt ? nt + ' task con questa modalità' : 'nessun task con questa modalità'}</div>
                 <div style="display:flex;gap:6px;margin-top:8px">
@@ -6721,6 +6731,7 @@ $dataJson = json_encode(ykanPublicData($data));
         const r = await api('save_work_modes', { modes: workModes().concat(add) });
         if (!r.success) return;
         boardData.config.work_modes = r.modes;
+        modeSyncSkill();
         toast('✨ Aggiunte ' + add.length + ' modalità: ritoccale con ✏️', 'success');
         claudeRenderBody();
     }
@@ -6784,7 +6795,7 @@ $dataJson = json_encode(ykanPublicData($data));
             <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
                 <button class="btn btn-primary" onclick="modeSave()">💾 Salva</button>
                 <button class="btn" onclick="modeEdit=null;claudeRenderBody()">Annulla</button>
-                <span class="mode-tok">~${ctxK(modeTokens(e))} token in tutto</span>
+                <span class="mode-tok">${modeTokHtml(e, e.description)}</span>
             </div>
         </div>`;
     }
@@ -6836,6 +6847,7 @@ $dataJson = json_encode(ykanPublicData($data));
             const r = await api('save_work_modes', { modes });
             if (!r.success) return;
             boardData.config.work_modes = r.modes;
+            modeSyncSkill();
         }
         const changedId = e.pinned ? null : e.id;
         modeEdit = null;
@@ -6852,7 +6864,7 @@ $dataJson = json_encode(ykanPublicData($data));
         if (!confirm(`Eliminare la modalità «${m.name}»?` + (on.length ? `\nÈ attiva su ${on.map(l => l.name).join(', ')}: lì torna tutto com'era.` : ''))) return;
         for (const l of on) await setLaneMode(l.id, '', { quiet: true });
         const r = await api('save_work_modes', { modes: workModes().filter(x => x.id !== id) });
-        if (r.success) boardData.config.work_modes = r.modes;
+        if (r.success) { boardData.config.work_modes = r.modes; modeSyncSkill(); }
         claudeRenderBody();
         render();
     }
@@ -10560,7 +10572,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
         const lane = boardData.swimlanes.find(l => l.id === card.swimlane_id);
         // Progetto in Light + task con categoria: la sessione parte caricando quella modalità
         const wm = card.work_mode_id && card.work_mode_id !== 'p-light' && modeById(card.work_mode_id);
-        let prompt = wm ? `/modalita ${wm.id}\n\n` : '';
+        let prompt = wm ? `/modalità ${wm.id}\n\n` : '';
         prompt += `Task Ykan #${card.seq || ''} — ${card.title}\n`;
         if (label) prompt += `[${label.name}] `;
         prompt += `Priorità: ${card.priority}\n`;

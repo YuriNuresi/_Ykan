@@ -759,7 +759,7 @@ function scanSkillDir(dir) {
         const fm = ctxFrontmatter(raw);
         const disabled = String(fm['disable-model-invocation']) === 'true';
         out.push({ id: name, name: fm.name || name, description: fm.description || '', disabled,
-            tokens: disabled ? 0 : estTokens((fm.name || name) + ' ' + (fm.description || '')) + 6, file });
+            tokens: disabled ? 0 : estTokens((fm.name || name) + ' ' + (fm.description || '')) + 6, bodyTokens: estTokens(raw), file });
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -1369,13 +1369,53 @@ function clearWorkMode(dir) {
 // Catalogo di tutto quello che si può mettere in una modalità (plugin con le loro skill, skill utente)
 function modeCatalog() {
     const plugins = listAllPlugins().map(p => ({ key: p.key, name: p.name, source: p.source, description: p.description,
-        tokens: p.tokens, skills: p.skills.map(s => ({ name: s.name, description: s.description, tokens: s.tokens })),
+        tokens: p.tokens, skills: p.skills.map(s => ({ name: s.name, description: s.description, tokens: s.tokens, bodyTokens: s.bodyTokens })),
         agents: p.agents.length, hooks: p.hooks.total, mcp: p.mcp,
         // agenti e comandi restano nel contesto finché il plugin è acceso, anche tenendo una sola skill
         baseTokens: p.agents.reduce((t, a) => t + a.tokens, 0) + p.commandTokens }));
     const skills = scanSkillDir(path.join(claudeHome(), 'skills')).map(({ file, ...x }) => x)
         .concat(scanSkillDir(path.join(claudeHome(), 'skills', 'synced')).map(({ file, ...x }) => x));
     return { plugins, skills };
+}
+
+// Le modalità di Ykan scritte per la skill /modalità (~/.claude/skills/modalità/modes.json): per ogni
+// modalità le regole e l'indice delle skill (nome, a cosa serve, file da leggere solo quando serve).
+// Lo chiama la board quando le modalità cambiano: un solo elenco, quello di Ykan.
+function syncModesForSkill(modes) {
+    const plugins = listAllPlugins();
+    const installed = readJsonFile(path.join(claudeHome(), 'plugins', 'installed_plugins.json'), {}).plugins || {};
+    const rootOf = key => { const e = [].concat(installed[key] || []).filter(x => x && x.installPath).pop(); return e ? e.installPath : ''; };
+    const userSk = scanSkillDir(path.join(claudeHome(), 'skills'));
+    const out = { _nota: 'Generato da Ykan (Bridge): non modificare a mano, cambia le modalità in Ykan → Claude → Modalità.', generated_at: new Date().toISOString(), modes: [] };
+    for (const m of [].concat(modes || [])) {
+        if (!m || !/^[\w-]{1,40}$/.test(String(m.id || ''))) continue;
+        const idx = [];
+        for (const n of [].concat(m.skills || [])) {
+            const sk = userSk.find(x => x.name === n || x.id === n);
+            idx.push(sk ? { name: sk.name, file: sk.file, description: sk.description, tokens: sk.bodyTokens }
+                : { name: String(n), file: '', description: '(non è nelle tue skill: se esiste, richiamala con /' + n + ')', tokens: 0 });
+        }
+        const agents = [];
+        for (const [key, v] of Object.entries(m.plugins || {})) {
+            const p = plugins.find(x => x.key === key);
+            if (!p) continue;
+            for (const sk of p.skills) {
+                const full = p.name + ':' + sk.name;
+                if (v !== 'all' && !(Array.isArray(v) && v.includes(full))) continue;
+                const root = rootOf(key);
+                const file = root ? [path.join(root, 'skills', sk.id || sk.name, 'SKILL.md')].find(f => fs.existsSync(f)) || '' : '';
+                idx.push({ name: full, file, description: sk.description, tokens: sk.bodyTokens || 0 });
+            }
+            for (const a of p.agents) if (v === 'all' || (Array.isArray(v) && v.includes(p.name + ':' + a.name))) agents.push(p.name + ':' + a.name);
+        }
+        const alias = [m.id.replace(/^p-/, ''), String(m.name || '').toLowerCase()].concat(m.alias || []).filter(Boolean);
+        out.modes.push({ id: m.id, name: m.name || '', icon: m.icon || '', alias: [...new Set(alias)], rules: String(m.description || ''), skills: idx, agents });
+    }
+    const dir = path.join(claudeHome(), 'skills', 'modalità');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'modes.json');
+    ctxWrite(file, JSON.stringify(out, null, 2) + '\n');
+    return { ok: true, file, modes: out.modes.length };
 }
 
 // Claude propone cosa tenere per una modalità, leggendo solo nome e descrizione di plugin e skill
@@ -3928,12 +3968,13 @@ function handleRequest(req, res, parsed) {
             return json(200, { mode: fs.existsSync(dir) ? modePublicState(dir) : null });
         } catch (e) { return json(500, { error: String((e && e.message) || e) }); }
     }
-    if (req.method === 'POST' && /^\/claude\/mode\/(apply|clear|propose|context|suggest)$/.test(parsed.pathname)) {
+    if (req.method === 'POST' && /^\/claude\/mode\/(apply|clear|propose|context|suggest|sync)$/.test(parsed.pathname)) {
         if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
         if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(415, { error: 'serve application/json' });
         readBody(req, 500000).then(async raw => {
             const b = JSON.parse(raw || '{}');
             const action = parsed.pathname.split('/').pop();
+            if (action === 'sync') return json(200, syncModesForSkill(b.modes || []));
             if (action === 'suggest') return json(200, await suggestWorkMode(b.dir ? path.resolve(String(b.dir)) : '', b.task || {}, b.modes || []));
             if (action === 'propose') return json(200, await proposeWorkMode(String(b.name || ''), String(b.description || ''), b.pinned || null));
             const dir = path.resolve(String(b.dir || ''));
