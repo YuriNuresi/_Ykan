@@ -788,6 +788,36 @@ function countHooks(root) {
     return { total, events };
 }
 
+// Hook con id spegnibile singolarmente (convenzione ecc: ECC_DISABLED_HOOKS=id,id in env).
+// Gli id vengono da hooks/hooks.metadata.json più quelli dentro i dispatcher (es. pre:bash:gateguard-fact-force).
+const hookIdCache = new Map();
+function pluginHookIds(root) {
+    if (hookIdCache.has(root)) return hookIdCache.get(root);
+    const meta = readJsonFile(path.join(root, 'hooks', 'hooks.metadata.json'), null);
+    const out = [];
+    if (meta && meta.entries) {
+        const seen = new Set();
+        for (const [event, list] of Object.entries(meta.entries)) for (const e of [].concat(list)) {
+            if (!e || !e.id || seen.has(e.id)) continue;
+            seen.add(e.id); out.push({ id: e.id, event, description: e.description || '' });
+        }
+        for (const sub of ['scripts/hooks', 'scripts/lib']) {
+            const d = path.join(root, sub);
+            if (!fs.existsSync(d)) continue;
+            for (const f of fs.readdirSync(d).filter(f => f.endsWith('.js'))) {
+                let txt = '';
+                try { txt = fs.readFileSync(path.join(d, f), 'utf8'); } catch (_) { continue; }
+                for (const m of txt.matchAll(/'((?:pre|post):bash:[a-z-]+)'/g)) {
+                    if (seen.has(m[1])) continue;
+                    seen.add(m[1]); out.push({ id: m[1], event: m[1].startsWith('pre') ? 'PreToolUse' : 'PostToolUse', description: '(dentro il dispatcher Bash)' });
+                }
+            }
+        }
+    }
+    hookIdCache.set(root, out);
+    return out;
+}
+
 function describePlugin(key, root, source) {
     const manifest = readJsonFile(path.join(root, '.claude-plugin', 'plugin.json'), {});
     const skillDirs = [].concat(manifest.skills || './skills/').map(p => path.join(root, String(p)));
@@ -800,7 +830,7 @@ function describePlugin(key, root, source) {
     const hooks = countHooks(root);
     const tokens = [...skills, ...agents, ...commands].reduce((s, x) => s + x.tokens, 0);
     return { key, name: key.split('@')[0], source, description: manifest.description || '', version: manifest.version || '',
-        skills: skills.map(({ file, ...s }) => s), agents, commands: commands.length,
+        skills: skills.map(({ file, ...s }) => s), agents, commands: commands.length, commandList: commands, hookList: pluginHookIds(root),
         commandTokens: commands.reduce((s, x) => s + x.tokens, 0), mcp, hooks, tokens };
 }
 
@@ -872,11 +902,19 @@ function listMcpServers(plugins) {
 
 function contextInventory() {
     const plugins = effectivePlugins(listAllPlugins(), '');
+    const comp = globalComponentState();
+    const deniedAgents = new Set(comp.agents);
+    for (const p of plugins) {
+        const offSk = x => comp.overrides[p.name + ':' + x.name] && comp.overrides[p.name + ':' + x.name] !== 'on' && comp.overrides[p.name + ':' + x.name] !== 'name-only';
+        p.tokens = p.skills.filter(x => !offSk(x)).reduce((t, x) => t + x.tokens, 0)
+            + p.agents.filter(a => !deniedAgents.has(p.name + ':' + a.name)).reduce((t, a) => t + a.tokens, 0)
+            + p.commandList.filter(x => !offSk(x)).reduce((t, x) => t + x.tokens, 0);
+    }
     const userSkills = scanSkillDir(path.join(claudeHome(), 'skills')).map(({ file, ...s }) => s);
     const claudeMd = claudeMdInfo('');
     const total = plugins.filter(p => p.enabled).reduce((s, p) => s + p.tokens, 0)
         + userSkills.reduce((s, x) => s + x.tokens, 0) + claudeMd.reduce((s, x) => s + x.tokens, 0);
-    return { plugins, userSkills, mcp: listMcpServers(plugins), claudeMd, totalTokens: total,
+    return { plugins, userSkills, mcp: listMcpServers(plugins), claudeMd, totalTokens: total, components: comp,
         projects: knownProjectDirs().map(d => ({ dir: d, name: path.basename(d) })) };
 }
 
@@ -1100,6 +1138,55 @@ function setSkillOverridesBatch(dir, overrides) {
     }
     if (Object.keys(ov).length) settings.skillOverrides = ov; else delete settings.skillOverrides;
     return { ok: true, file, changed: n, backup: ctxWrite(file, JSON.stringify(settings, null, 2) + '\n') };
+}
+
+// === COMPONENTI SINGOLI DI UN PLUGIN (solo globale, ~/.claude/settings.json) ===
+// skill e comandi → skillOverrides["plugin:nome"] = "off"; agenti → permissions.deny "Agent(plugin:nome)"
+// (provato: l'agente sparisce dall'elenco in contesto); hook ecc → env.ECC_DISABLED_HOOKS.
+function globalComponentState() {
+    const s = readJsonFile(path.join(claudeHome(), 'settings.json'), {}) || {};
+    const deny = ((s.permissions || {}).deny || []).map(String);
+    const agents = new Set(deny.map(d => (d.match(/^Agent\((.+)\)$/) || [])[1]).filter(Boolean));
+    const hooks = new Set(String((s.env || {}).ECC_DISABLED_HOOKS || '').split(',').map(x => x.trim().toLowerCase()).filter(Boolean));
+    return { overrides: s.skillOverrides || {}, agents: [...agents], hooks: [...hooks] };
+}
+
+function setPluginItems(items) {
+    const plugins = listAllPlugins();
+    const file = path.join(claudeHome(), 'settings.json');
+    const s = readJsonFile(file, null) || (fs.existsSync(file) ? (() => { throw new Error('JSON non valido in ' + file); })() : {});
+    const ov = (s.skillOverrides && typeof s.skillOverrides === 'object') ? s.skillOverrides : {};
+    s.permissions = s.permissions || {};
+    let deny = Array.isArray(s.permissions.deny) ? s.permissions.deny : [];
+    s.env = s.env || {};
+    const hooks = String(s.env.ECC_DISABLED_HOOKS || '').split(',').map(x => x.trim()).filter(Boolean);
+    let n = 0;
+    for (const it of [].concat(items || [])) {
+        const p = plugins.find(x => x.name === it.plugin);
+        const name = String(it.name || '');
+        if (!p || !/^[\w.:-]{1,120}$/.test(name)) continue;
+        const on = !!it.enabled;
+        if (it.kind === 'skill' || it.kind === 'command') {
+            const key = p.name + ':' + name;
+            if (on) delete ov[key]; else ov[key] = 'off';
+        } else if (it.kind === 'agent') {
+            const rule = 'Agent(' + p.name + ':' + name + ')';
+            deny = deny.filter(d => d !== rule);
+            if (!on) deny.push(rule);
+        } else if (it.kind === 'hook') {
+            if (!p.hookList.some(h => h.id === name)) continue;
+            const i = hooks.findIndex(h => h.toLowerCase() === name.toLowerCase());
+            if (on && i >= 0) hooks.splice(i, 1);
+            if (!on && i < 0) hooks.push(name);
+        } else continue;
+        n++;
+    }
+    if (Object.keys(ov).length) s.skillOverrides = ov; else delete s.skillOverrides;
+    if (deny.length) s.permissions.deny = deny; else delete s.permissions.deny;
+    if (!Object.keys(s.permissions).length) delete s.permissions;
+    if (hooks.length) s.env.ECC_DISABLED_HOOKS = hooks.join(','); else delete s.env.ECC_DISABLED_HOOKS;
+    if (!Object.keys(s.env).length) delete s.env;
+    return { ok: true, file, changed: n, backup: ctxWrite(file, JSON.stringify(s, null, 2) + '\n') };
 }
 
 // === MODALITÀ DI LAVORO (Front-end, Backend, …) ===
@@ -3787,6 +3874,14 @@ function handleRequest(req, res, parsed) {
             if (action === 'clear') return json(200, clearWorkMode(dir));
             json(200, await workModeContext(dir, b.mode || {}));
         }).catch(e => json(500, { error: String((e && e.message) || e) }));
+        return;
+    }
+
+    if (req.method === 'POST' && parsed.pathname === '/claude/context/items') {
+        if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
+        if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(415, { error: 'serve application/json' });
+        readBody(req, 500000).then(raw => json(200, setPluginItems(JSON.parse(raw || '{}').items)))
+            .catch(e => json(500, { error: String((e && e.message) || e) }));
         return;
     }
 

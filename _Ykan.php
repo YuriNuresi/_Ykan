@@ -3963,6 +3963,19 @@ try {
        . "<p>Il .env letto è: <code>{$envs}</code>. Correggi i DB_* oppure togli <code>YKAN_STORAGE=mysql</code> per tornare al file JSON.</p></body>";
     exit;
 }
+// Modalità "Light" (base leggera + /modalita in chat): aggiunta una sola volta; se la cancelli non torna
+if (empty($data['config']['light_mode_seeded'])) {
+    $hasLight = false;
+    foreach ((array)($data['config']['work_modes'] ?? []) as $m) if (($m['id'] ?? '') === 'p-light') $hasLight = true;
+    if (!$hasLight) {
+        if (!is_array($data['config']['work_modes'] ?? null)) $data['config']['work_modes'] = [];
+        array_unshift($data['config']['work_modes'], ['id' => 'p-light', 'name' => 'Light', 'icon' => '🪶',
+            'description' => "Base leggera: all'apertura della sessione solo ovh-yuri (base) e /modalita, tutti i plugin spenti. Il resto si aggiunge in chat con /modalita X; lanciando un task Ykan scrive da solo /modalita <categoria del task>.",
+            'plugins' => [], 'skills' => ['ovh-yuri', 'modalita']]);
+    }
+    $data['config']['light_mode_seeded'] = true;
+    saveData($data);
+}
 $dataJson = json_encode(ykanPublicData($data));
 ?>
 <!DOCTYPE html>
@@ -6940,7 +6953,8 @@ $dataJson = json_encode(ykanPublicData($data));
     // Lancio di Claude da un task con categoria: se il progetto è in un'altra modalità, chiede sempre
     async function modeLaunchCheck(card, lane) {
         const want = card.work_mode_id && modeById(card.work_mode_id);
-        if (!want || !lane || !lane.local_path || lane.mode_id === want.id) return;
+        // Progetto in Light: la categoria del task si carica in chat con /modalita (cardTaskPrompt), la cartella non cambia
+        if (!want || !lane || !lane.local_path || lane.mode_id === want.id || lane.mode_id === 'p-light') return;
         const cur = modeById(lane.mode_id);
         if (!confirm(`Il task è «${modeLabel(want)}», il progetto ${lane.name} è ${cur ? 'in «' + modeLabel(cur) + '»' : 'senza modalità'}.\nPasso il progetto a «${modeLabel(want)}» prima di aprire la sessione?`)) return;
         await setLaneMode(lane.id, want.id);
@@ -10544,7 +10558,11 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
     // Prompt con il contesto del task, lo stesso per terminale interno e Claude Desktop
     function cardTaskPrompt(card) {
         const label = card.label_id ? boardData.labels.find(l => l.id === card.label_id) : null;
-        let prompt = `Task Ykan #${card.seq || ''} — ${card.title}\n`;
+        const lane = boardData.swimlanes.find(l => l.id === card.swimlane_id);
+        // Progetto in Light + task con categoria: la sessione parte caricando quella modalità
+        const wm = card.work_mode_id && card.work_mode_id !== 'p-light' && modeById(card.work_mode_id);
+        let prompt = lane && lane.mode_id === 'p-light' && wm ? `/modalita ${wm.id}\n\n` : '';
+        prompt += `Task Ykan #${card.seq || ''} — ${card.title}\n`;
         if (label) prompt += `[${label.name}] `;
         prompt += `Priorità: ${card.priority}\n`;
         if (card.description) prompt += `\n${card.description}\n`;
@@ -11376,10 +11394,46 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
             ${open ? `<div class="focus-blockers" style="max-height:360px;overflow-y:auto;font-size:12px">
                 ${p.hooks.total ? '<div><b>Hook:</b> ' + escHtml(Object.entries(p.hooks.events).map(([e, n]) => e + ' ' + n).join(', ')) + '</div>' : ''}
                 ${p.mcp.length ? '<div><b>MCP:</b> ' + escHtml(p.mcp.join(', ')) + '</div>' : ''}
-                ${p.skills.map(s => `<div>🧩 <b>${escHtml(s.name)}</b> <span style="color:var(--text2)">~${s.tokens} — ${escHtml(s.description.slice(0, 160))}</span></div>`).join('')}
-                ${p.agents.map(s => `<div>🤖 <b>${escHtml(s.name)}</b> <span style="color:var(--text2)">~${s.tokens} — ${escHtml(s.description.slice(0, 160))}</span></div>`).join('')}
+                ${!dir && ctxState.inv && ctxState.inv.components ? ctxPluginItemsHtml(p) : `${p.skills.map(s => `<div>🧩 <b>${escHtml(s.name)}</b> <span style="color:var(--text2)">~${s.tokens} — ${escHtml(s.description.slice(0, 160))}</span></div>`).join('')}
+                ${p.agents.map(s => `<div>🤖 <b>${escHtml(s.name)}</b> <span style="color:var(--text2)">~${s.tokens} — ${escHtml(s.description.slice(0, 160))}</span></div>`).join('')}`}
             </div>` : ''}
         </div>`;
+    }
+
+    // Componenti singoli di un plugin (solo globale): skill/comandi → skillOverrides, agenti → deny Agent(...), hook ecc → ECC_DISABLED_HOOKS
+    ctxState.itemTab = ctxState.itemTab || {};
+    function ctxItemOn(p, kind, name) {
+        const c = ctxState.inv.components, key = p.name + ':' + name;
+        if (kind === 'agent') return !c.agents.includes(key);
+        if (kind === 'hook') return !c.hooks.includes(name.toLowerCase());
+        const st = c.overrides[key];
+        return !st || st === 'on' || st === 'name-only';
+    }
+    function ctxPluginItemsHtml(p) {
+        const js = s => JSON.stringify(s).replace(/"/g, '&quot;');
+        const tabs = { skill: ['🧩 Skill', p.skills], command: ['⌨️ Comandi', p.commandList || []], agent: ['🤖 Agenti', p.agents], hook: ['🪝 Hook', p.hookList || []] };
+        const cur = ctxState.itemTab[p.key] || 'skill';
+        const [, list] = tabs[cur];
+        const nameOf = x => x.id && cur === 'hook' ? x.id : x.name;
+        const on = list.filter(x => ctxItemOn(p, cur, nameOf(x))).length;
+        const gg = (p.hookList || []).filter(h => /gateguard/.test(h.id));
+        const ggOn = gg.some(h => ctxItemOn(p, 'hook', h.id));
+        return `<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px">
+                ${Object.entries(tabs).filter(([, [, l]]) => l.length).map(([k, [lab, l]]) => `<button class="btn ${k === cur ? 'btn-primary' : ''}" style="padding:2px 8px;font-size:12px" onclick="ctxState.itemTab[${js(p.key)}]=${js(k)};claudeRenderBody()">${lab} ${l.filter(x => ctxItemOn(p, k, k === 'hook' ? x.id : x.name)).length}/${l.length}</button>`).join('')}
+                ${gg.length ? `<span style="flex:1"></span><button class="btn" style="padding:2px 8px;font-size:12px" onclick="ctxSetItems(${js(gg.map(h => ({ plugin: p.name, kind: 'hook', name: h.id, enabled: !ggOn })))}, ${js((ggOn ? 'Spegnere' : 'Riaccendere') + ' GateGuard (' + gg.length + ' hook)')})">${ggOn ? '🚧 Spegni GateGuard' : '🚧 Riaccendi GateGuard'}</button>` : ''}
+            </div>
+            <div style="margin-bottom:4px">${on}/${list.length} accesi ·
+                <a href="#" onclick="event.preventDefault();ctxSetItems(${js(list.map(x => ({ plugin: p.name, kind: cur, name: nameOf(x), enabled: true })))}, 'Accendere tutti (${list.length})')">accendi tutti</a> ·
+                <a href="#" onclick="event.preventDefault();ctxSetItems(${js(list.map(x => ({ plugin: p.name, kind: cur, name: nameOf(x), enabled: false })))}, 'Spegnere tutti (${list.length})')">spegni tutti</a></div>
+            ${list.map(x => { const n = nameOf(x), ok = ctxItemOn(p, cur, n);
+                return `<div style="display:flex;gap:6px;align-items:flex-start;${ok ? '' : 'opacity:.55'}">${ctxSwitch(ok, `ctxSetItems([{plugin:${JSON.stringify(p.name)},kind:${JSON.stringify(cur)},name:${JSON.stringify(n)},enabled:this.checked}])`)}
+                    <span><b>${escHtml(n)}</b> <span style="color:var(--text2)">${x.tokens != null ? '~' + x.tokens + ' — ' : (x.event ? escHtml(x.event) + ' — ' : '')}${escHtml((x.description || '').slice(0, 160))}</span></span></div>`; }).join('')}`;
+    }
+    async function ctxSetItems(items, label) {
+        if (label && !confirm(label + '?\nScrive in ~/.claude/settings.json (con backup). Vale dalla prossima sessione.')) return;
+        try { const r = await ctxCall('/claude/context/items', { items }); toast('✅ ' + r.changed + ' modifiche — valgono dalla prossima sessione', 'success'); }
+        catch (e) { toast('❌ ' + e.message, 'error'); }
+        await ctxLoad();
     }
 
     function ctxSkillRow(s, dir, usage) {
