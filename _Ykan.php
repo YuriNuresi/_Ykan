@@ -6652,27 +6652,25 @@ $dataJson = json_encode(ykanPublicData($data));
     function modesHtml() {
         if (modeCat === undefined) return '<div class="dash-empty">Leggo plugin e skill installati…</div>';
         if (modeCat === null) return '<div class="dash-empty"><i class="ib"></i> Bridge non raggiungibile o da aggiornare (serve la 0.9.5): le modalità leggono plugin e skill dal PC.' + (modeCatErr ? '<br><small>Motivo: ' + escHtml(modeCatErr) + '</small>' : '') + ' <button class="btn" onclick="modeCat=undefined;claudeRenderBody();modeLoadCatalog()">↻ Riprova</button></div>';
-        const pinnedG = boardData.config.mode_pinned || modeSelEmpty();
-        let html = `<div class="dash-sub" style="margin-bottom:10px">Una <b>modalità</b> tiene accesi solo i plugin e le skill che servono per un tipo di lavoro; il resto esce dal contesto
-            (le skill restano richiamabili con <code>/nome</code>). La scegli per un progetto dal Kanban (🔧 → Modalità) o da Contesto, e vale dalle sessioni nuove.</div>
+        const base = ctxState.inv && ctxState.inv.base;
+        let html = `<div class="dash-sub" style="margin-bottom:10px">Una <b>modalità</b> dice cosa caricare per un tipo di lavoro: skill da attivare (nella base sono nascoste) e regole.
+            Si usa dai task (la categoria del task: il lancio scrive <code>/modalita X</code>) o in chat con <code>/modalita X</code>. Una modalità fa da base di tutte le sessioni: si sceglie in Contesto.</div>
             <div style="display:flex;gap:8px;margin-bottom:12px">
                 <button class="btn btn-primary" onclick="modeNew()">＋ Nuova modalità</button>
                 <button class="btn" onclick="modeAddPresets()" title="Crea le modalità consigliate che non hai ancora">✨ Modalità suggerite</button>
-                <button class="btn" onclick="modeEditPinned('global')">📌 Fissi globali (${Object.keys(pinnedG.plugins || {}).length + (pinnedG.skills || []).length})</button>
                 <button class="btn" onclick="modeCat=undefined;claudeRenderBody();modeLoadCatalog()" title="Rileggi plugin e skill">↻</button>
             </div>`;
         if (modeEdit) html += modeEditorHtml();
-        const used = id => boardData.swimlanes.filter(l => l.mode_id === id).map(l => l.name);
         html += workModes().map(m => {
             const sel = { plugins: m.plugins || {}, skills: m.skills || [] };
             const np = Object.keys(sel.plugins).length;
             const ns = Object.entries(sel.plugins).reduce((t, [, v]) => t + (v === 'all' ? 0 : v.length), 0) + sel.skills.length;
-            const on = used(m.id);
+            const nt = (boardData.cards || []).filter(c => c.work_mode_id === m.id && !c.archived).length;
             return `<div class="mode-card">
                 <h4><span>${escHtml(m.icon || '🎛️')}</span>${escHtml(m.name)}
                     <span class="mode-tok">${np} plugin · ${ns} skill scelte · ~${ctxK(modeTokens(sel))} token</span></h4>
                 ${m.description ? `<div class="dash-sub" style="margin-top:4px">${escHtml(m.description)}</div>` : ''}
-                <div class="dash-sub" style="margin-top:4px">${on.length ? 'Attiva su: ' + on.map(escHtml).join(', ') : 'Non attiva su nessun progetto'}</div>
+                <div class="dash-sub" style="margin-top:4px">${base && base.id === m.id ? '🏁 <b>Base di tutte le sessioni</b> · ' : ''}${nt ? nt + ' task con questa modalità' : 'nessun task con questa modalità'}</div>
                 <div style="display:flex;gap:6px;margin-top:8px">
                     <button class="btn" onclick="modeOpen('${escHtml(m.id)}')">✏️ Modifica</button>
                     <button class="btn btn-danger" onclick="modeDelete('${escHtml(m.id)}')">Elimina</button>
@@ -6912,6 +6910,7 @@ $dataJson = json_encode(ykanPublicData($data));
     }
 
     function modeChipHtml(lane) {
+        return ''; // dal 1/12/2026 le modalità non si assegnano più ai progetti (solo ai task e in chat)
         if (!lane.local_path || (!lane.mode_id && !modeBusy[lane.id])) return '';
         const m = modeById(lane.mode_id);
         const txt = modeBusy[lane.id] ? '⏳ ' + modeBusy[lane.id] : modeLabel(m) || '?';
@@ -6952,6 +6951,7 @@ $dataJson = json_encode(ykanPublicData($data));
 
     // Lancio di Claude da un task con categoria: se il progetto è in un'altra modalità, chiede sempre
     async function modeLaunchCheck(card, lane) {
+        return; // modalità non più per progetto: quella del task arriva in chat con /modalita (cardTaskPrompt)
         const want = card.work_mode_id && modeById(card.work_mode_id);
         // Progetto in Light: la categoria del task si carica in chat con /modalita (cardTaskPrompt), la cartella non cambia
         if (!want || !lane || !lane.local_path || lane.mode_id === want.id || lane.mode_id === 'p-light') return;
@@ -7179,7 +7179,6 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
             { label: 'Nuovo task (attuale)', icon: '＋', action: () => openCardModal(null, firstCol.id, lane.id, vers[0].id) },
             pasteItem(firstCol.id, lane.id, vers[0].id),
             { label: 'Nuova riga versione', icon: '➕', action: () => addVersionRow(lane.id) },
-            lane.local_path ? { label: 'Modalità di lavoro', icon: '🎛️', sub: modeMenuItems(lane) } : null,
             { label: 'Apri tutte le righe', icon: '▼', action: () => setAll(true) },
             { label: 'Chiudi tutte le righe', icon: '▲', action: () => setAll(false) },
             '-',
@@ -10561,7 +10560,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
         const lane = boardData.swimlanes.find(l => l.id === card.swimlane_id);
         // Progetto in Light + task con categoria: la sessione parte caricando quella modalità
         const wm = card.work_mode_id && card.work_mode_id !== 'p-light' && modeById(card.work_mode_id);
-        let prompt = lane && lane.mode_id === 'p-light' && wm ? `/modalita ${wm.id}\n\n` : '';
+        let prompt = wm ? `/modalita ${wm.id}\n\n` : '';
         prompt += `Task Ykan #${card.seq || ''} — ${card.title}\n`;
         if (label) prompt += `[${label.name}] `;
         prompt += `Priorità: ${card.priority}\n`;
@@ -11470,21 +11469,46 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
         const h = t => `<h3 style="margin:18px 0 8px;font-size:15px">${t}</h3>`;
         const userSkTok = inv.userSkills.reduce((s, x) => s + x.tokens, 0);
         const mdTok = inv.claudeMd.reduce((s, x) => s + x.tokens, 0);
-        const lane = claudeSelectedLane();
-        if (lane) {
-            if (ctxState.dir !== lane.local_path) { ctxLoadProject(lane.local_path); return '<div class="dash-empty">Leggo le sessioni del progetto…</div>'; }
-            return ctxProjectHtml();
-        }
-        let html = `<div class="dash-sub" style="margin-bottom:8px">Stima del contesto fisso di ogni sessione (globale): <b>~${ctxK(inv.totalTokens)} token</b>
+        // Qui solo la modalità iniziale (globale): le scelte per progetto stanno nelle Modalità
+        let html = ctxBaseBarHtml(inv) + `<div class="dash-sub" style="margin-bottom:8px">Stima del contesto fisso di ogni sessione (globale): <b>~${ctxK(inv.totalTokens)} token</b>
             (plugin attivi ${ctxK(inv.totalTokens - userSkTok - mdTok)}, skill tue ${ctxK(userSkTok)}, CLAUDE.md ${ctxK(mdTok)}). Le modifiche valgono dalla sessione successiva.</div>`;
         html += h('1 · Plugin (globale)') + inv.plugins.slice().sort((a, b) => b.tokens - a.tokens).map(p => ctxPluginCard(p, '')).join('');
-        html += h('Skill tue (~/.claude/skills)') + inv.userSkills.map(s => ctxSkillRow(s, '', null)).join('');
+        html += h('Skill tue (~/.claude/skills)') + inv.userSkills.map(s => ctxSkillRow(Object.assign({}, s, { disabled: s.disabled || s.hidden }), '', null)).join('');
         html += h('Server MCP') + inv.mcp.map(m => `<div class="dash-sub">🔌 ${escHtml(m.name)} <span class="git-tag">${escHtml(m.scope)}</span>${m.needsAuth ? ' <span class="git-tag" style="background:#fee2e2;color:#991b1b">autenticazione mai fatta / non si connette</span>' : ''}</div>`).join('');
 
-        html += h('2 · Un progetto') + '<div class="dash-sub">Scegli un progetto nel menu in alto per vedere il suo contesto effettivo, le skill usate davvero e ottimizzarlo.</div>';
-
-        html += h('3 · Analisi CLAUDE.md globale') + `<div class="dash-sub" style="margin-bottom:6px">${inv.claudeMd.map(c => escHtml(c.file) + ' (' + c.lines + ' righe, ~' + c.tokens + ' token)').join(' · ')} + indici memoria dei progetti. Claude propone, tu approvi ogni correzione (con backup).</div>` + ctxAnalysisHtml('');
+        html += h('2 · Analisi CLAUDE.md globale') + `<div class="dash-sub" style="margin-bottom:6px">${inv.claudeMd.map(c => escHtml(c.file) + ' (' + c.lines + ' righe, ~' + c.tokens + ' token)').join(' · ')} + indici memoria dei progetti. Claude propone, tu approvi ogni correzione (con backup).</div>` + ctxAnalysisHtml('');
         return html;
+    }
+
+    // Modalità iniziale: la base di ogni sessione Claude (anche senza progetto), scritta in ~/.claude/settings.json
+    function ctxBaseBarHtml(inv) {
+        const cur = inv.base;
+        const opts = workModes().map(m => `<option value="${escHtml(m.id)}" ${cur && cur.id === m.id ? 'selected' : ''}>${escHtml(modeLabel(m))}</option>`).join('');
+        return `<div class="dash-projcard" style="margin-bottom:10px"><div class="dash-projhead"><b>🏁 Modalità iniziale di Claude</b><span style="flex:1"></span>
+            <span class="dash-when">${cur ? 'attiva: ' + escHtml((cur.icon || '') + ' ' + cur.name) : 'nessuna (config a mano)'}</span></div>
+            <div class="dash-sub">Vale per ogni sessione, anche senza progetto: plugin accesi ma tutte le skill e i comandi nascosti (0 token, richiamabili con /nome), tranne quelli della modalità scelta; agenti e hook dei plugin spenti.
+            Le altre modalità si assegnano a progetti e task, o si richiamano in chat con /modalita.</div>
+            <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap"><select id="ctxBaseSel" style="width:auto">${opts}</select>
+            <button class="btn btn-primary" onclick="ctxBaseApply()">Applica come base</button>
+            ${cur ? '<button class="btn" onclick="ctxBaseClear()">↩️ Ripristina com\'era prima</button>' : ''}</div></div>`;
+    }
+    async function ctxBaseApply() {
+        const m = modeById(document.getElementById('ctxBaseSel').value);
+        if (!m) return;
+        if (!confirm(`Usare «${modeLabel(m)}» come modalità iniziale di Claude?\nScrive in ~/.claude/settings.json (con backup): tutti gli altri plugin spenti, le altre skill tue solo a comando. Vale dalla prossima sessione.`)) return;
+        try {
+            const r = await ctxCall('/claude/base/apply', { mode: m });
+            // le modalità non stanno più nei progetti: tolgo quelle rimaste (settings.local.json torna com'era)
+            for (const l of boardData.swimlanes.filter(l => l.mode_id)) await setLaneMode(l.id, '', { quiet: true });
+            toast(`✅ Base: ${r.summary.skillsKept} skill sempre attive, ${r.summary.skillsHidden} nascoste (/nome), ${r.summary.agentsOff} agenti e ${r.summary.hooksOff} hook spenti`, 'success');
+        } catch (e) { toast('❌ ' + e.message, 'error'); }
+        await ctxLoad();
+    }
+    async function ctxBaseClear() {
+        if (!confirm('Rimettere plugin e skill globali come erano prima della modalità iniziale?')) return;
+        try { await ctxCall('/claude/base/clear', {}); toast('✅ Ripristinato', 'success'); }
+        catch (e) { toast('❌ ' + e.message, 'error'); }
+        await ctxLoad();
     }
 
     // Contesto di un solo progetto (quello scelto in alto)
@@ -11574,6 +11598,8 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
 
     function claudeRenderBody() {
         const body = document.getElementById('claudeBody');
+        // Contesto e Modalità sono globali: il menu dei progetti lì non serve
+        document.getElementById('claudeMemProject').style.display = ['context', 'modes'].includes(claudeTabName) ? 'none' : '';
         const memNow = claudeMemory[document.getElementById('claudeMemProject').value];
         const counts = { skills: claudeSkills ? claudeSkills.length : '', plugins: Array.isArray(claudePlugins) ? claudePlugins.length : '',
             memory: memNow && memNow.files ? memNow.files.length : '',

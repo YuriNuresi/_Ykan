@@ -910,11 +910,12 @@ function contextInventory() {
             + p.agents.filter(a => !deniedAgents.has(p.name + ':' + a.name)).reduce((t, a) => t + a.tokens, 0)
             + p.commandList.filter(x => !offSk(x)).reduce((t, x) => t + x.tokens, 0);
     }
-    const userSkills = scanSkillDir(path.join(claudeHome(), 'skills')).map(({ file, ...s }) => s);
+    const userSkills = scanSkillDir(path.join(claudeHome(), 'skills')).map(({ file, ...s }) => s)
+        .map(x => (['off', 'user-invocable-only'].includes(comp.overrides[x.name]) ? Object.assign(x, { hidden: true, tokens: 0 }) : x));
     const claudeMd = claudeMdInfo('');
     const total = plugins.filter(p => p.enabled).reduce((s, p) => s + p.tokens, 0)
         + userSkills.reduce((s, x) => s + x.tokens, 0) + claudeMd.reduce((s, x) => s + x.tokens, 0);
-    return { plugins, userSkills, mcp: listMcpServers(plugins), claudeMd, totalTokens: total, components: comp,
+    return { plugins, userSkills, mcp: listMcpServers(plugins), claudeMd, totalTokens: total, components: comp, base: baseModeState() && baseModeState().mode,
         projects: knownProjectDirs().map(d => ({ dir: d, name: path.basename(d) })) };
 }
 
@@ -1253,13 +1254,13 @@ function applyWorkMode(dir, mode, pinned, context) {
         sum.tokens += p.agents.reduce((t, a) => t + a.tokens, 0) + p.commandTokens;
         for (const sk of p.skills) {
             const n = p.name + ':' + sk.name;
-            if (w === 'all' || w.has(n)) { delete ov[n]; sum.skillsKept++; sum.tokens += sk.tokens; }
+            if (w === 'all' || w.has(n)) { ov[n] = 'on'; sum.skillsKept++; sum.tokens += sk.tokens; }
             else { ov[n] = 'user-invocable-only'; sum.skillsHidden++; }
         }
     }
     for (const sk of listSkills(dir)) {
         if (sk.source === 'project') continue; // le skill del progetto restano come sono
-        if (skills.has(sk.name)) { delete ov[sk.name]; sum.skillsKept++; }
+        if (skills.has(sk.name)) { ov[sk.name] = 'on'; sum.skillsKept++; } // esplicito: vince sulla modalità iniziale globale
         else { ov[sk.name] = 'user-invocable-only'; sum.skillsHidden++; }
     }
     hooks.SessionStart = (hooks.SessionStart || []).filter(g => !isModeHook(g));
@@ -1282,6 +1283,71 @@ function applyWorkMode(dir, mode, pinned, context) {
         applied_at: new Date().toISOString(), summary, previous: prev }, null, 2) + '\n');
     modeGitExclude(dir);
     return { ok: true, summary, backup };
+}
+
+// === MODALITÀ INIZIALE (base globale di Claude, anche senza progetto) ===
+// Scrive in ~/.claude/settings.json: plugin non scelti spenti, skill utente non scelte "user-invocable-only".
+// Lo stato di prima resta in ~/.claude/ykan-base.json e torna con clearBaseMode.
+const BASE_STATE = () => path.join(claudeHome(), 'ykan-base.json');
+function baseModeState() { return readJsonFile(BASE_STATE(), null); }
+function applyBaseMode(mode) {
+    if (!mode || !/^[\w-]{1,40}$/.test(String(mode.id || ''))) throw new Error('modalità non valida');
+    const file = path.join(claudeHome(), 'settings.json');
+    const s = readSettings(file);
+    const st = baseModeState();
+    const clone = v => (v == null ? {} : JSON.parse(JSON.stringify(v)));
+    const prev = st && st.previous ? st.previous : { enabledPlugins: s.enabledPlugins ?? null, skillOverrides: s.skillOverrides ?? null,
+        deny: (s.permissions && s.permissions.deny) ?? null, disabledHooks: (s.env && s.env.ECC_DISABLED_HOOKS) ?? null };
+    const ep = clone(prev.enabledPlugins), ov = clone(prev.skillOverrides);
+    // plugin tutti accesi, ma skill e comandi nascosti (0 token, richiamabili con /plugin:nome) tranne quelli della modalità;
+    // agenti in deny (non si possono nascondere), hook con id (ecc) spenti
+    const deny = [].concat(prev.deny || []).filter(d => !/^Agent\(/.test(String(d)));
+    const hooksOff = [];
+    const { want, skills } = modeWanted(mode, null);
+    const sum = { pluginsOn: [], pluginsOff: 0, skillsKept: 0, skillsHidden: 0, agentsOff: 0, hooksOff: 0 };
+    for (const p of listAllPlugins()) {
+        const w = want[p.key];
+        ep[p.key] = true; sum.pluginsOn.push(p.name);
+        for (const sk of [...p.skills, ...p.commandList]) {
+            const n = p.name + ':' + sk.name;
+            if (w === 'all' || (w && w.has(n))) { delete ov[n]; sum.skillsKept++; } else { ov[n] = 'user-invocable-only'; sum.skillsHidden++; }
+        }
+        if (w !== 'all') for (const a of p.agents) { deny.push('Agent(' + p.name + ':' + a.name + ')'); sum.agentsOff++; }
+        for (const h of p.hookList) { hooksOff.push(h.id); sum.hooksOff++; }
+    }
+    for (const sk of listSkills('')) {
+        if (skills.has(sk.name)) { delete ov[sk.name]; sum.skillsKept++; }
+        else if (!ov[sk.name] || ov[sk.name] === 'on') { ov[sk.name] = 'user-invocable-only'; sum.skillsHidden++; }
+    }
+    s.enabledPlugins = ep;
+    if (Object.keys(ov).length) s.skillOverrides = ov; else delete s.skillOverrides;
+    s.permissions = s.permissions || {};
+    if (deny.length) s.permissions.deny = deny; else delete s.permissions.deny;
+    if (!Object.keys(s.permissions).length) delete s.permissions;
+    s.env = s.env || {};
+    if (hooksOff.length) s.env.ECC_DISABLED_HOOKS = hooksOff.join(','); else delete s.env.ECC_DISABLED_HOOKS;
+    if (!Object.keys(s.env).length) delete s.env;
+    const backup = ctxWrite(file, JSON.stringify(s, null, 2) + '\n');
+    ctxWrite(BASE_STATE(), JSON.stringify({ mode: { id: mode.id, name: mode.name || '', icon: mode.icon || '' },
+        applied_at: new Date().toISOString(), summary: sum, previous: prev }, null, 2) + '\n');
+    return { ok: true, summary: sum, backup };
+}
+function clearBaseMode() {
+    const st = baseModeState();
+    if (!st) return { ok: true, none: true };
+    const file = path.join(claudeHome(), 'settings.json');
+    const s = readSettings(file);
+    const pv = st.previous || {};
+    for (const k of ['enabledPlugins', 'skillOverrides']) { const v = pv[k]; if (v == null) delete s[k]; else s[k] = v; }
+    s.permissions = s.permissions || {};
+    if (pv.deny == null) delete s.permissions.deny; else s.permissions.deny = pv.deny;
+    if (!Object.keys(s.permissions).length) delete s.permissions;
+    s.env = s.env || {};
+    if (pv.disabledHooks == null) delete s.env.ECC_DISABLED_HOOKS; else s.env.ECC_DISABLED_HOOKS = pv.disabledHooks;
+    if (!Object.keys(s.env).length) delete s.env;
+    const backup = ctxWrite(file, JSON.stringify(s, null, 2) + '\n');
+    try { fs.unlinkSync(BASE_STATE()); } catch (_) { /* già tolto */ }
+    return { ok: true, backup };
 }
 
 function clearWorkMode(dir) {
@@ -3873,6 +3939,16 @@ function handleRequest(req, res, parsed) {
             if (action === 'apply') return json(200, applyWorkMode(dir, b.mode || null, b.pinned || null, String(b.context || '')));
             if (action === 'clear') return json(200, clearWorkMode(dir));
             json(200, await workModeContext(dir, b.mode || {}));
+        }).catch(e => json(500, { error: String((e && e.message) || e) }));
+        return;
+    }
+
+    if (req.method === 'POST' && /^\/claude\/base\/(apply|clear)$/.test(parsed.pathname)) {
+        if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
+        if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(415, { error: 'serve application/json' });
+        readBody(req, 200000).then(raw => {
+            const b = JSON.parse(raw || '{}');
+            json(200, parsed.pathname.endsWith('/apply') ? applyBaseMode(b.mode || null) : clearBaseMode());
         }).catch(e => json(500, { error: String((e && e.message) || e) }));
         return;
     }
