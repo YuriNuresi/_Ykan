@@ -4921,6 +4921,7 @@ $dataJson = json_encode(ykanPublicData($data));
                 <button data-tab="routines" onclick="claudeNav('routines')">Routine <span class="dash-count"></span></button>
                 <button data-tab="context" onclick="claudeNav('context')">Contesto <span class="dash-count"></span></button>
                 <button data-tab="modes" onclick="claudeNav('modes')">Modalità <span class="dash-count"></span></button>
+                <button data-tab="mcp" onclick="claudeNav('mcp')">Connettori <span class="dash-count"></span></button>
                 <button data-tab="providers" onclick="claudeNav('providers')">Provider AI <span class="dash-count"></span></button>
                 <button data-tab="rc" onclick="claudeNav('rc')">Remote Control <span class="dash-count"></span></button>
             <button data-tab="news" onclick="showView('claude');claudeTab('news')">Novità <span class="dash-count"></span></button>
@@ -5617,6 +5618,7 @@ $dataJson = json_encode(ykanPublicData($data));
             <button data-tab="routines" onclick="claudeTab('routines')">Routine <span class="dash-count"></span></button>
             <button data-tab="context" onclick="claudeTab('context')">Contesto <span class="dash-count"></span></button>
             <button data-tab="modes" onclick="claudeTab('modes')">Modalità <span class="dash-count"></span></button>
+            <button data-tab="mcp" onclick="claudeTab('mcp')">Connettori <span class="dash-count"></span></button>
             <button data-tab="providers" onclick="claudeTab('providers')">Provider AI <span class="dash-count"></span></button>
         </div>
         <div id="claudeBody"></div>
@@ -11611,7 +11613,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
     function claudeRenderBody() {
         const body = document.getElementById('claudeBody');
         // Contesto e Modalità sono globali: il menu dei progetti lì non serve
-        document.getElementById('claudeMemProject').style.display = ['context', 'modes'].includes(claudeTabName) ? 'none' : '';
+        document.getElementById('claudeMemProject').style.display = ['context', 'modes', 'mcp'].includes(claudeTabName) ? 'none' : '';
         const memNow = claudeMemory[document.getElementById('claudeMemProject').value];
         const counts = { skills: claudeSkills ? claudeSkills.length : '', plugins: Array.isArray(claudePlugins) ? claudePlugins.length : '',
             memory: memNow && memNow.files ? memNow.files.length : '',
@@ -11621,6 +11623,9 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
             body.innerHTML = provHtml();
         } else if (claudeTabName === 'modes') {
             body.innerHTML = modesHtml();
+        } else if (claudeTabName === 'mcp') {
+            body.innerHTML = mcpHtml();
+            if (mcpState === undefined) mcpLoad();
         } else if (claudeTabName === 'context') {
             body.innerHTML = ctxRender();
         } else if (claudeTabName === 'news') {
@@ -11733,6 +11738,74 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
         return claudeScopeLine() + (old ? '<div class="dash-sub" style="color:#dc2626">Aggiorna il Bridge alla 0.6.0 per cambiare lo stato delle skill.</div>' : '');
     }
 
+    // ---- Pagina Claude → Connettori (MCP locali, dei plugin, connettori claude.ai, Code Mode) ----
+    let mcpState;
+    async function mcpLoad() {
+        try { mcpState = await ctxCall('/claude/mcp'); } catch (e) { mcpState = { error: e.message }; }
+        if (claudeTabName === 'mcp') claudeRenderBody();
+    }
+    async function mcpToggle(kind, name, on) {
+        if (!confirm((on ? 'Accendere ' : 'Spegnere ') + name + '?\nModifica con backup, vale dalla prossima sessione.')) { claudeRenderBody(); return; }
+        try { await ctxCall('/claude/mcp/toggle', { kind, name, on }); toast('✅ Salvato — vale dalla prossima sessione', 'success'); }
+        catch (e) { toast('❌ ' + e.message, 'error'); }
+        mcpLoad();
+    }
+    async function codeModeInstall() {
+        if (!confirm('Installare Ykan Code Mode come server MCP (~/.claude.json, con backup)?\nDà a Claude solo 3 strumenti: search, execute (script JS sul PC, ogni chiamata ti chiede il permesso) e modalita.')) return;
+        try { await ctxCall('/claude/codemode/install', {}); toast('✅ Code Mode installato: vale dalla prossima sessione', 'success'); }
+        catch (e) { toast('❌ ' + e.message, 'error'); }
+        mcpLoad();
+    }
+    function mcpHtml() {
+        const st = mcpState;
+        if (st === undefined) return '<div class="dash-empty">Carico…</div>';
+        if (st.error) return `<div class="dash-empty"><i class="ib"></i> Bridge non raggiungibile o da aggiornare (serve la 0.9.16): ${escHtml(st.error)}</div>`;
+        const h = t => `<h3 style="margin:18px 0 8px;font-size:15px">${t}</h3>`;
+        const js = s => JSON.stringify(s).replace(/"/g, '&quot;');
+        const row = (on, toggle, title, sub) => `<div class="dash-projcard" style="${on ? '' : 'opacity:.6'}"><div class="dash-projhead">${toggle}<b>${title}</b></div>${sub ? `<div class="dash-sub">${sub}</div>` : ''}</div>`;
+        const cm = st.codemode || {};
+        let html = `<div class="dash-sub">Server MCP gestibili da file (valgono dalla sessione successiva) e connettori di claude.ai. Regola: connettori spenti di default, accesi solo dalla modalità che li usa.</div>`;
+        html += h('⚡ Code Mode') + row(cm.on, '', 'ykan-codemode',
+            `Al posto di tanti strumenti: <code>search</code> (catalogo skill, agenti, riferimenti, modalità), <code>execute</code> (script JS sul PC, con backup prima di scrivere) e <code>modalita</code>. ${cm.on ? '✅ attivo' : `<button class="btn btn-primary" onclick="codeModeInstall()">${cm.installed ? 'Riaccendi' : 'Installa'}</button>`}`);
+        html += h('Server MCP tuoi (~/.claude.json)') + (st.user.length ? st.user.map(m => row(m.on, ctxSwitch(m.on, `mcpToggle('utente', ${JSON.stringify(m.name)}, this.checked)`), escHtml(m.name), escHtml(m.detail || ''))).join('') : '<div class="dash-empty">Nessuno</div>');
+        html += h('Server MCP dei plugin') + (st.plugin.length ? st.plugin.map(m => row(m.on, ctxSwitch(m.on, `mcpToggle('plugin', ${JSON.stringify(m.rule)}, this.checked)`), escHtml(m.plugin + ' · ' + m.name), m.pluginOn ? '' : 'plugin spento')).join('') : '<div class="dash-empty">Nessuno</div>');
+        html += h('Connettori claude.ai') + `<div class="dash-sub" style="margin-bottom:6px">Non si gestiscono da file: si accendono dal menu + della chat, oppure li accende Claude con <code>set_session_connector_enabled</code> (vale dal turno dopo). Scrivi nelle regole della modalità quali servono, es. «connettori: Canva, Google Drive».</div>`
+            + st.connectors.map(c => `<div class="dash-sub">🔌 ${escHtml(c.name)}</div>`).join('');
+        return html;
+    }
+
+    // ---- Scomponi a livelli (skill tue) ----
+    const splitState = {};
+    async function skillSplit(id) {
+        splitState[id] = { busy: Date.now() };
+        const tick = setInterval(() => claudeTabName === 'skills' && claudeRenderBody(), 2000);
+        claudeRenderBody();
+        try { splitState[id].result = await ctxCall('/claude/skill/split', { id }); }
+        catch (e) { splitState[id].error = e.message; }
+        clearInterval(tick); splitState[id].busy = 0; claudeRenderBody();
+    }
+    async function skillSplitSave(id) {
+        const r = splitState[id] && splitState[id].result;
+        if (!r || !confirm(`Salvare la skill «${id}» divisa in ${r.files.length} file?\nI file attuali vanno in backup.`)) return;
+        try { await ctxCall('/claude/skill/split/save', { id, files: r.files }); splitState[id].saved = true; toast('✅ Skill scomposta', 'success'); claudeFetchSkills(); }
+        catch (e) { toast('❌ ' + e.message, 'error'); }
+        claudeRenderBody();
+    }
+    function skillSplitHtml(sk) {
+        const st = splitState[sk.id];
+        // solo le skill grandi: sotto ~3k token scomporre non serve
+        if (sk.source !== 'user' || (!st && !(sk.tokens > 3000))) return '';
+        const btn = `<button class="btn" style="padding:2px 8px;font-size:12px" ${st && st.busy ? 'disabled' : ''} onclick="skillSplit(${JSON.stringify(sk.id).replace(/"/g, '&quot;')})" title="Claude divide la skill in livello 1 (regole + indice) e file di livello 2/3">${st && st.busy ? '⏳ ' + Math.round((Date.now() - st.busy) / 1000) + 's' : '🪜 Scomponi a livelli (~' + ctxK(sk.tokens || 0) + ' token)'}</button>`;
+        if (!st || st.busy) return `<div style="margin-top:6px">${btn}</div>`;
+        if (st.error) return `<div style="margin-top:6px">${btn} <span class="dash-sub">Errore: ${escHtml(st.error)}</span></div>`;
+        const r = st.result;
+        return `<div class="focus-blockers" style="margin-top:6px;font-size:12px">
+            <div><b>Proposta</b> (${r.seconds}s) — prima ~${ctxK(r.originalTokens)} token, livello 1 ~${ctxK((r.files.find(f => f.path === 'SKILL.md') || {}).tokens || 0)}</div>
+            <div class="dash-sub" style="white-space:pre-wrap">${escHtml(r.summary)}</div>
+            ${r.files.map(f => `<details><summary>L${f.level} · <code>${escHtml(f.path)}</code> · ~${ctxK(f.tokens)} token</summary><pre style="white-space:pre-wrap;max-height:300px;overflow:auto">${escHtml(f.content)}</pre></details>`).join('')}
+            <div style="margin-top:6px">${st.saved ? '✅ Salvata' : `<button class="btn btn-primary" onclick="skillSplitSave(${JSON.stringify(sk.id).replace(/"/g, '&quot;')})">Salva</button> ${btn}`}</div></div>`;
+    }
+
     function skillCardHtml(sk) {
         const key = 'skill|' + sk.source + '|' + sk.id;
         const scope = claudeSelectedLane() ? 'local' : 'user';
@@ -11753,6 +11826,7 @@ Assegnarla al task?`)) cardPatch(card, { work_mode_id: m.id });
                 <span class="dash-when">${escHtml(new Date(sk.modified).toLocaleDateString('it-IT'))}</span>
             </div>
             ${sk.description ? `<div class="dash-sub" style="cursor:pointer" onclick="claudeToggle('${k}')">${escHtml(sk.description)}</div>` : ''}
+            ${skillSplitHtml(sk)}
             ${claudeExpanded.has(key) ? `<div class="focus-blockers" id="claudeContent_${key.replace(/[^\w]/g, '_')}"><div class="dash-empty">Carico…</div></div>` : ''}
         </div>`;
     }

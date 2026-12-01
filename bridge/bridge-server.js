@@ -486,7 +486,7 @@ function listSkills(localPath) {
             const meta = parseFrontmatter(raw);
             const name = meta.name || id;
             const st = { user: ov.user[name] || null, project: ov.project[name] || null, local: ov.local[name] || null };
-            out.push({ id, source, name, description: meta.description || '', modified: stat.mtime.toISOString(),
+            out.push({ id, source, name, description: meta.description || '', modified: stat.mtime.toISOString(), tokens: Math.ceil(stat.size / 4),
                 overrides: st, effective: st.local || st.project || st.user || 'on' });
         }
     };
@@ -1409,13 +1409,119 @@ function syncModesForSkill(modes) {
             for (const a of p.agents) if (v === 'all' || (Array.isArray(v) && v.includes(p.name + ':' + a.name))) agents.push(p.name + ':' + a.name);
         }
         const alias = [m.id.replace(/^p-/, ''), String(m.name || '').toLowerCase()].concat(m.alias || []).filter(Boolean);
-        out.modes.push({ id: m.id, name: m.name || '', icon: m.icon || '', alias: [...new Set(alias)], rules: String(m.description || ''), skills: idx, agents });
+        out.modes.push({ id: m.id, name: m.name || '', icon: m.icon || '', alias: [...new Set(alias)], rules: String(m.description || ''), skills: idx, agents, connectors: [].concat(m.connectors || []).map(String) });
     }
     const dir = path.join(claudeHome(), 'skills', 'modalità');
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'modes.json');
     ctxWrite(file, JSON.stringify(out, null, 2) + '\n');
     return { ok: true, file, modes: out.modes.length };
+}
+
+// === CONNETTORI E MCP (pagina Claude → Connettori) ===
+// Server MCP utente (~/.claude.json mcpServers): spegnere = spostarli in _ykanDisabledMcpServers (stesso file, con backup).
+// MCP dei plugin: deny "mcp__plugin_<plugin>_<server>" in ~/.claude/settings.json.
+// Connettori claude.ai: solo elenco (si accendono dall'app o con set_session_connector_enabled).
+function mcpOverview() {
+    const cfg = readJsonFile(path.join(os.homedir(), '.claude.json'), {}) || {};
+    const s = readJsonFile(path.join(claudeHome(), 'settings.json'), {}) || {};
+    const deny = new Set(((s.permissions || {}).deny || []).map(String));
+    const user = Object.entries(cfg.mcpServers || {}).map(([name, c]) => ({ name, kind: 'utente', on: true, detail: c.command ? (c.command + ' ' + [].concat(c.args || []).join(' ')).slice(0, 120) : (c.url || '') }))
+        .concat(Object.entries(cfg._ykanDisabledMcpServers || {}).map(([name, c]) => ({ name, kind: 'utente', on: false, detail: c.command || c.url || '' })));
+    const plugin = [];
+    for (const p of effectivePlugins(listAllPlugins(), '')) for (const m of p.mcp) {
+        const rule = 'mcp__plugin_' + p.name + '_' + m;
+        plugin.push({ name: m, plugin: p.name, kind: 'plugin', on: p.enabled && !deny.has(rule), pluginOn: p.enabled, rule });
+    }
+    const connectors = [].concat(cfg.claudeAiMcpEverConnected || []).map(n => ({ name: String(n).replace(/^claude\.ai /, ''), kind: 'claude.ai' }));
+    return { user, plugin, connectors };
+}
+function setMcpEnabled(kind, name, on) {
+    if (kind === 'utente') {
+        const file = path.join(os.homedir(), '.claude.json');
+        const cfg = readJsonFile(file, null);
+        if (!cfg) throw new Error('~/.claude.json non leggibile');
+        cfg.mcpServers = cfg.mcpServers || {}; cfg._ykanDisabledMcpServers = cfg._ykanDisabledMcpServers || {};
+        const [from, to] = on ? [cfg._ykanDisabledMcpServers, cfg.mcpServers] : [cfg.mcpServers, cfg._ykanDisabledMcpServers];
+        if (!from[name]) throw new Error('server non trovato: ' + name);
+        to[name] = from[name]; delete from[name];
+        if (!Object.keys(cfg._ykanDisabledMcpServers).length) delete cfg._ykanDisabledMcpServers;
+        return { ok: true, backup: ctxWrite(file, JSON.stringify(cfg, null, 2)) };
+    }
+    if (kind === 'plugin') {
+        const it = mcpOverview().plugin.find(x => x.rule === name);
+        if (!it) throw new Error('server sconosciuto');
+        const file = path.join(claudeHome(), 'settings.json');
+        const s = readSettings(file);
+        s.permissions = s.permissions || {};
+        const deny = [].concat(s.permissions.deny || []).filter(d => d !== it.rule);
+        if (!on) deny.push(it.rule);
+        if (deny.length) s.permissions.deny = deny; else delete s.permissions.deny;
+        if (!Object.keys(s.permissions).length) delete s.permissions;
+        return { ok: true, backup: ctxWrite(file, JSON.stringify(s, null, 2) + '\n') };
+    }
+    throw new Error('tipo non gestibile da file');
+}
+
+// === SCOMPONI A LIVELLI (skill utente) ===
+// Claude (senza strumenti) divide SKILL.md: livello 1 = SKILL.md corto (regole sempre valide + indice "leggi se…"),
+// livelli 2/3 = file in ref/. La board mostra l'anteprima con i token; si salva solo dopo conferma (con backup).
+async function splitSkillProposal(id) {
+    const file = skillFile('user', '', id);
+    const raw = fs.readFileSync(file, 'utf8');
+    const prompt = [
+        'Devi scomporre una skill di Claude Code a livelli (progressive disclosure), SENZA perdere contenuto.',
+        'Livello 1 = nuovo SKILL.md: frontmatter identico (name, description), poi solo le regole che valgono SEMPRE e un indice:',
+        'per ogni file di livello 2/3 una riga "- `ref/<file>.md` — leggi se …" (condizione concreta). Massimo ~1500 token.',
+        'Livello 2 = file ref/ per i casi frequenti; livello 3 = file ref/ per dettagli rari, esempi lunghi, tabelle, cataloghi.',
+        "Ogni riga dell'originale deve finire in esattamente un file (puoi solo spostare, togliere doppioni e aggiungere titoli).",
+        "Nomi file: minuscolo-con-trattini.md. Lingua: quella dell'originale.",
+        'Rispondi SOLO con JSON: {"summary":"2 righe su come hai diviso","files":[{"path":"SKILL.md","level":1,"content":"…"},{"path":"ref/x.md","level":2,"content":"…"}]}',
+        '', '=== SKILL.md ORIGINALE ===', raw
+    ].join('\n');
+    const started = Date.now();
+    const j = extractJson(await runClaudePrint(prompt, 900000));
+    const files = [].concat(j.files || []).filter(f => f && typeof f.content === 'string' && /^(SKILL\.md|ref\/[\w.-]+\.md)$/.test(String(f.path)))
+        .map(f => ({ path: f.path, level: Number(f.level) || (f.path === 'SKILL.md' ? 1 : 2), content: f.content, tokens: estTokens(f.content) }));
+    if (!files.some(f => f.path === 'SKILL.md')) throw new Error('la proposta non contiene SKILL.md');
+    return { id, summary: String(j.summary || ''), files, originalTokens: estTokens(raw), seconds: Math.round((Date.now() - started) / 1000) };
+}
+function splitSkillSave(id, files) {
+    const dir = path.dirname(skillFile('user', '', id));
+    const backups = [];
+    for (const f of [].concat(files || [])) {
+        if (!f || typeof f.content !== 'string' || !/^(SKILL\.md|ref\/[\w.-]+\.md)$/.test(String(f.path))) continue;
+        const abs = path.join(dir, f.path);
+        const b = backupInto(SKILL_BACKUP_DIR, abs, path.join('user', id, f.path));
+        if (b) backups.push(b);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs + '.ykan-tmp', f.content, 'utf8');
+        fs.renameSync(abs + '.ykan-tmp', abs);
+    }
+    return { ok: true, backups };
+}
+
+// === CODE MODE: server MCP "ykan-codemode" con solo search + execute (codemode-mcp.js accanto al Bridge) ===
+const CODEMODE_NAME = 'ykan-codemode';
+function codeModeScript() {
+    const dir = process.execPath.toLowerCase().endsWith('ykan-bridge.exe') ? path.dirname(process.execPath) : __dirname;
+    return path.join(dir, 'codemode-mcp.js');
+}
+function codeModeState() {
+    const cfg = readJsonFile(path.join(os.homedir(), '.claude.json'), {}) || {};
+    return { installed: !!((cfg.mcpServers || {})[CODEMODE_NAME] || (cfg._ykanDisabledMcpServers || {})[CODEMODE_NAME]),
+        on: !!(cfg.mcpServers || {})[CODEMODE_NAME], script: codeModeScript() };
+}
+function codeModeInstall() {
+    const script = codeModeScript();
+    if (!fs.existsSync(script)) throw new Error('manca ' + script);
+    const file = path.join(os.homedir(), '.claude.json');
+    const cfg = readJsonFile(file, null);
+    if (!cfg) throw new Error('~/.claude.json non leggibile');
+    cfg.mcpServers = cfg.mcpServers || {};
+    cfg.mcpServers[CODEMODE_NAME] = { type: 'stdio', command: 'node', args: [script], env: {} };
+    if (cfg._ykanDisabledMcpServers) delete cfg._ykanDisabledMcpServers[CODEMODE_NAME];
+    return { ok: true, backup: ctxWrite(file, JSON.stringify(cfg, null, 2)) };
 }
 
 // Claude propone cosa tenere per una modalità, leggendo solo nome e descrizione di plugin e skill
@@ -1943,6 +2049,9 @@ function runClaudePrint(prompt, timeoutMs, opts = {}) {
 
 // Se la risposta non e' JSON valido la si salva in ~/.ykan-last-ai-answer.txt per capire cosa e' successo.
 function extractJson(text) {
+    // prima tutto il testo dalla prima { all'ultima }: il contenuto può avere ``` (skill con blocchi di codice)
+    const a0 = text.indexOf('{'), b0 = text.lastIndexOf('}');
+    if (a0 >= 0 && b0 > a0) { try { return JSON.parse(text.slice(a0, b0 + 1)); } catch (_) { /* provo col blocco ``` */ } }
     const m = text.match(/```(?:json)?\s*([\s\S]*?)```/);
     const raw = m ? m[1] : text;
     const a = raw.indexOf('{'), b = raw.lastIndexOf('}');
@@ -3991,6 +4100,23 @@ function handleRequest(req, res, parsed) {
         readBody(req, 200000).then(raw => {
             const b = JSON.parse(raw || '{}');
             json(200, parsed.pathname.endsWith('/apply') ? applyBaseMode(b.mode || null) : clearBaseMode());
+        }).catch(e => json(500, { error: String((e && e.message) || e) }));
+        return;
+    }
+
+    if (req.method === 'GET' && parsed.pathname === '/claude/mcp') {
+        try { return json(200, Object.assign(mcpOverview(), { codemode: codeModeState() })); }
+        catch (e) { return json(500, { error: String((e && e.message) || e) }); }
+    }
+    if (req.method === 'POST' && /^\/claude\/(mcp\/toggle|skill\/split|skill\/split\/save|codemode\/install)$/.test(parsed.pathname)) {
+        if (!isAllowedOrigin(origin)) return json(403, { error: 'origin non ammessa' });
+        if (!/^application\/json/.test(req.headers['content-type'] || '')) return json(415, { error: 'serve application/json' });
+        readBody(req, 3000000).then(async raw => {
+            const b = JSON.parse(raw || '{}');
+            if (parsed.pathname === '/claude/mcp/toggle') return json(200, setMcpEnabled(String(b.kind), String(b.name), !!b.on));
+            if (parsed.pathname === '/claude/skill/split') return json(200, await splitSkillProposal(String(b.id)));
+            if (parsed.pathname === '/claude/skill/split/save') return json(200, splitSkillSave(String(b.id), b.files));
+            json(200, codeModeInstall());
         }).catch(e => json(500, { error: String((e && e.message) || e) }));
         return;
     }
