@@ -6018,7 +6018,19 @@ $dataJson = json_encode(ykanPublicData($data));
                 body: JSON.stringify(data)
             });
             if (res.status === 401 && YKAN_USER) { location.reload(); return { success: false }; } // sessione scaduta: torna alla pagina di accesso
-            const result = await res.json();
+            // Il server (o il proxy OVH) può rispondere con una pagina HTML d'errore, es. 504 se PHP ci mette troppo:
+            // niente JSON.parse su quella, ma un messaggio che dice cosa è fallito.
+            const text = await res.text();
+            let result;
+            try { result = JSON.parse(text); } catch (_) {
+                const why = res.status === 504 ? 'il server non ha risposto in tempo (504)'
+                    : res.status >= 500 ? 'errore del server (' + res.status + ')'
+                    : 'risposta non valida (' + res.status + ')';
+                const msg = `«${action}»: ${why}`;
+                console.warn('[api]', action, res.status, text.slice(0, 300));
+                toast('Errore ' + msg, 'error');
+                return { success: false, error: msg, status: res.status };
+            }
             const silentActions = ['get_data', 'gemini_analyze', 'ai_status', 'claude_execute', 'claude_status', 'list_themes', 'burndown_data', 'loose_ends', 'link_session', 'session_state', 'github_repo_status', 'bridge_list', 'bridge_pair_code', 'memory_review_get', 'memory_snapshot_save', 'memory_proposal_state', 'memory_proposals_save', 'claude_news', 'skanno_status', 'skanno_issues', 'loops_get'];
             if (result.success) {
                 if (!silentActions.includes(action)) {
